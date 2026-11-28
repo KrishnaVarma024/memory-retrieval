@@ -23,7 +23,7 @@ import numpy as np
 
 from .bm25 import BM25
 from .dense import ExactIndex
-from .fusion import NORMALISATIONS, combine, order, rrf
+from .fusion import NORMALISATIONS, combine, rrf
 from .text import Analyzer
 
 RETRIEVERS = ("bm25", "dense")
@@ -128,18 +128,30 @@ def candidate_set(bm25_scores: np.ndarray, dense_scores: np.ndarray, depth: int)
 
 def fuse(candidates: CandidateSet, config: FusionConfig, k: int) -> np.ndarray:
     """The k best document positions for one query under one fusion setting."""
+    return fuse_scored(candidates, config, k)[0]
+
+
+def fuse_scored(candidates: CandidateSet, config: FusionConfig, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """The k best document positions and their fused scores, best first.
+
+    The reranker (Phase 4) needs the scores as well as the order: it can blend
+    its own score with the fused one. For a single retriever, the score is
+    that retriever's own.
+    """
     c = candidates.truncate(config.depth)
     if config.method in RETRIEVERS:
         r = RETRIEVERS.index(config.method)
-        mine = np.isfinite(c.ranks[r])
-        return c.docs[mine][np.argsort(c.ranks[r][mine], kind="stable")][:k]
+        mine = np.flatnonzero(np.isfinite(c.ranks[r]))
+        best = mine[np.argsort(c.ranks[r][mine], kind="stable")][:k]
+        return c.docs[best], c.scores[r][best]
     if config.method == "rrf":
         fused = rrf(c.ranks, config.k, (1 - config.weight, config.weight))
     elif config.method == "convex":
         fused = combine(c.scores, (1 - config.weight, config.weight), config.norm, THEORETICAL_MIN)
     else:  # raw_sum
         fused = combine(c.scores, (1.0, 1.0), "none")
-    return order(c.docs, fused, k)
+    best = np.lexsort((c.docs, -fused))[:k]  # the same rule as fusion.order: ties to the lower position
+    return c.docs[best], fused[best]
 
 
 class HybridSearcher:
