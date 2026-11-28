@@ -27,6 +27,19 @@ def ndcg_at_k(ranked: Sequence[str], judged: Mapping[str, int], k: int) -> float
     return dcg / idcg if idcg > 0 else 0.0
 
 
+def oracle_ndcg_at_k(candidates: Sequence[str], judged: Mapping[str, int], k: int) -> float:
+    """nDCG@k of the best possible reordering of candidates: the ceiling for any reranker of exactly these.
+
+    A perfect reranker puts the candidates in order of their judged grade, so
+    the ceiling depends only on which judged documents made it into the list.
+    """
+    gains = sorted((judged.get(doc, 0) for doc in candidates), reverse=True)[:k]
+    dcg = sum(g / math.log2(rank + 2) for rank, g in enumerate(gains))
+    ideal = sorted((r for r in judged.values() if r > 0), reverse=True)[:k]
+    idcg = sum(r / math.log2(rank + 2) for rank, r in enumerate(ideal))
+    return dcg / idcg if idcg > 0 else 0.0
+
+
 def recall_at_k(ranked: Sequence[str], judged: Mapping[str, int], k: int) -> float:
     relevant = {doc for doc, r in judged.items() if r > 0}
     if not relevant:
