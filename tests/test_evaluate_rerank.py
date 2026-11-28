@@ -1,6 +1,8 @@
 """The Phase 4 evaluation: the choice respects the budget, the ceiling is a true ceiling, and the protocol holds."""
 
+import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,7 +10,7 @@ import pytest
 import memret.evaluate_rerank as er
 from memret.datasets import SOURCES, Dataset
 from memret.metrics import ndcg_at_k, oracle_ndcg_at_k
-from memret.rerank import RerankConfig
+from memret.rerank import SHIPPED, RerankConfig
 
 DOC_IDS = [f"d{i}" for i in range(12)]
 TEXTS = [f"document number {i}" for i in range(12)]
@@ -130,3 +132,10 @@ def test_main_reranks_no_test_query_before_every_choice_is_fixed(monkeypatch, tm
     report = (tmp_path / "reports/phase4/rerank_scifact.json").read_text()
     assert '"chosen_on": [' in report and (tmp_path / "reports/phase4/rerank.md").exists()
 
+
+def test_shipped_setting_is_the_one_the_reports_chose():
+    # rerank.SHIPPED names the Phase 4 choice once; if a re-run chooses differently, this fails until it is updated.
+    report = Path(__file__).resolve().parents[1] / "reports" / "phase4" / "rerank_scifact.json"
+    chosen = json.loads(report.read_text())["chosen"]["budgeted"]
+    assert (chosen["candidates"], chosen["max_length"], chosen["weight"]) == \
+        (SHIPPED.candidates, SHIPPED.max_length, SHIPPED.weight)

@@ -1,0 +1,73 @@
+{
+  "dataset": "arguana",
+  "split": "test",
+  "queries": 1406,
+  "note": "Nothing was chosen on this dataset. BM25 uses Phase 1's default k1 and b, as in Phase 3.",
+  "setting": "top 10, 256 tokens, reranker weight 0.3",
+  "test_metrics": {
+    "Hybrid": {
+      "nDCG@10": 0.606302,
+      "MRR@10": 0.522582,
+      "R@100": 0.990043,
+      "R@1000": 0.990043
+    },
+    "Reranked": {
+      "nDCG@10": 0.610331,
+      "MRR@10": 0.527256,
+      "R@100": 0.990043,
+      "R@1000": 0.990043
+    },
+    "Reranker alone": {
+      "nDCG@10": 0.537056,
+      "MRR@10": 0.433278,
+      "R@100": 0.990043,
+      "R@1000": 0.990043
+    }
+  },
+  "comparisons": {
+    "Reranked vs Hybrid": {
+      "nDCG@10": {
+        "mean_a": 0.610331,
+        "mean_b": 0.606302,
+        "difference": 0.004029,
+        "ci_low": -0.001325,
+        "ci_high": 0.009349,
+        "p_value": 0.140286,
+        "queries": 1406
+      },
+      "MRR@10": {
+        "mean_a": 0.527256,
+        "mean_b": 0.522582,
+        "difference": 0.004674,
+        "ci_low": -0.00245,
+        "ci_high": 0.011717,
+        "p_value": 0.19628,
+        "queries": 1406
+      }
+    },
+    "Reranker alone vs Hybrid": {
+      "nDCG@10": {
+        "mean_a": 0.537056,
+        "mean_b": 0.606302,
+        "difference": -0.069246,
+        "ci_low": -0.083819,
+        "ci_high": -0.054745,
+        "p_value": 0.0001,
+        "queries": 1406
+      },
+      "MRR@10": {
+        "mean_a": 0.433278,
+        "mean_b": 0.522582,
+        "difference": -0.089304,
+        "ci_low": -0.108391,
+        "ci_high": -0.070498,
+        "p_value": 0.0001,
+        "queries": 1406
+      }
+    }
+  },
+  "ceiling": {
+    "oracle_nDCG@10": 0.871977,
+    "R@10": 0.871977
+  }
+}

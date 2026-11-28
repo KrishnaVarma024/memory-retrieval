@@ -1,0 +1,159 @@
+{
+  "scifact": {
+    "dataset": "scifact",
+    "queries": 300,
+    "config": "top 10, 256 tokens, reranker weight 0.3",
+    "budget_ms": 250.0,
+    "cost_model": {
+      "fixed_ms": 0.0,
+      "per_token_ms": 0.082959
+    },
+    "statuses": {
+      "reranked": 299,
+      "not_reranked": 1
+    },
+    "reranked_candidates": {
+      "mean": 9.966667,
+      "min": 0
+    },
+    "over_budget": 7,
+    "embed_ms": {
+      "n": 300,
+      "p50_ms": 10.332124,
+      "p95_ms": 13.3939,
+      "max_ms": 33.325042
+    },
+    "retrieve_ms": {
+      "n": 300,
+      "p50_ms": 0.548791,
+      "p95_ms": 0.661227,
+      "max_ms": 1.057625
+    },
+    "rerank_ms": {
+      "n": 300,
+      "p50_ms": 217.763917,
+      "p95_ms": 225.951221,
+      "max_ms": 322.014
+    },
+    "total_ms": {
+      "n": 300,
+      "p50_ms": 228.792104,
+      "p95_ms": 237.478224,
+      "max_ms": 341.972584
+    },
+    "served_nDCG@10": 0.745002,
+    "machine": {
+      "platform": "Linux-6.8.0-149-generic-aarch64-with-glibc2.35",
+      "machine": "aarch64",
+      "python": "3.12.15",
+      "numpy": "2.5.5",
+      "cpus": 4
+    },
+    "torch_threads": 4,
+    "openblas_threads": "1"
+  },
+  "nfcorpus": {
+    "dataset": "nfcorpus",
+    "queries": 323,
+    "config": "top 10, 256 tokens, reranker weight 0.3",
+    "budget_ms": 250.0,
+    "cost_model": {
+      "fixed_ms": 0.0,
+      "per_token_ms": 0.081942
+    },
+    "statuses": {
+      "reranked": 323
+    },
+    "reranked_candidates": {
+      "mean": 10.0,
+      "min": 10
+    },
+    "over_budget": 2,
+    "embed_ms": {
+      "n": 323,
+      "p50_ms": 8.241208,
+      "p95_ms": 9.461246,
+      "max_ms": 11.251791
+    },
+    "retrieve_ms": {
+      "n": 323,
+      "p50_ms": 0.385083,
+      "p95_ms": 0.45115,
+      "max_ms": 0.537917
+    },
+    "rerank_ms": {
+      "n": 323,
+      "p50_ms": 217.368042,
+      "p95_ms": 225.122463,
+      "max_ms": 263.37125
+    },
+    "total_ms": {
+      "n": 323,
+      "p50_ms": 226.03475,
+      "p95_ms": 235.255701,
+      "max_ms": 271.969334
+    },
+    "served_nDCG@10": 0.373544,
+    "machine": {
+      "platform": "Linux-6.8.0-149-generic-aarch64-with-glibc2.35",
+      "machine": "aarch64",
+      "python": "3.12.15",
+      "numpy": "2.5.5",
+      "cpus": 4
+    },
+    "torch_threads": 4,
+    "openblas_threads": "1"
+  },
+  "fiqa": {
+    "dataset": "fiqa",
+    "queries": 648,
+    "config": "top 10, 256 tokens, reranker weight 0.3",
+    "budget_ms": 250.0,
+    "cost_model": {
+      "fixed_ms": 0.0,
+      "per_token_ms": 0.083911
+    },
+    "statuses": {
+      "reranked": 648
+    },
+    "reranked_candidates": {
+      "mean": 10.0,
+      "min": 10
+    },
+    "over_budget": 32,
+    "embed_ms": {
+      "n": 648,
+      "p50_ms": 9.460355,
+      "p95_ms": 11.247302,
+      "max_ms": 19.764541
+    },
+    "retrieve_ms": {
+      "n": 648,
+      "p50_ms": 3.360833,
+      "p95_ms": 3.994746,
+      "max_ms": 8.116958
+    },
+    "rerank_ms": {
+      "n": 648,
+      "p50_ms": 221.872084,
+      "p95_ms": 235.081519,
+      "max_ms": 293.127375
+    },
+    "total_ms": {
+      "n": 648,
+      "p50_ms": 234.996896,
+      "p95_ms": 248.982156,
+      "max_ms": 306.820416
+    },
+    "served_nDCG@10": 0.42109,
+    "machine": {
+      "platform": "Linux-6.8.0-149-generic-aarch64-with-glibc2.35",
+      "machine": "aarch64",
+      "python": "3.12.15",
+      "numpy": "2.5.5",
+      "cpus": 4
+    },
+    "torch_threads": 4,
+    "openblas_threads": "1"
+  }
+}

@@ -5,12 +5,71 @@ keyword search, vector search, rank fusion, reranking, a crash-safe store, and
 memories that stay correct as facts change. Every result in this README comes
 from a command in the repository.
 
-**Status: Phase 3 of 7.** An evaluation harness and BM25 written from scratch
+**Status: Phase 4 of 7.** An evaluation harness and BM25 written from scratch
 (Phase 1); dense retrieval with an embedding model, a content-addressed
-embedding cache, a chunker, exact vector search and HNSW (Phase 2); and hybrid
-retrieval that fuses the two, with its worst losses read by hand (Phase 3).
-Each is checked against a published reference or the previous phase's numbers
-before anything is built on top.
+embedding cache, a chunker, exact vector search and HNSW (Phase 2); hybrid
+retrieval that fuses the two, with its worst losses read by hand (Phase 3); and
+cross-encoder reranking under a latency budget, measured on the machine that
+serves (Phase 4). Each is checked against a published reference or the
+previous phase's numbers before anything is built on top.
+
+## Phase 4 results
+
+A cross-encoder rereads the hybrid's best candidates, reading query and
+document together. The small reranker, ms-marco-MiniLM-L6-v2 (23M parameters),
+was tried at 132 settings: 10 to 50 candidates, 128 to 512 tokens per pair, and
+its weight against the fused score. One was chosen on development queries
+among those whose measured 95th-percentile latency fits Phase 0's budget of
+250 ms for the whole search on a 4-CPU machine: **the top 10, 256 tokens,
+reranker weight 0.3**.
+
+![quality and latency against candidates reread](reports/phase4/rerank.svg)
+
+| Dataset | nDCG@10, hybrid | Reranked | Reranked minus hybrid (95% interval) | Larger reranker | Ceiling, top 10 |
+| --- | --- | --- | --- | --- | --- |
+| SciFact | 0.7414 | 0.7450 | +0.004 (−0.006 to +0.013), Holm p = 0.48 | 0.7610 | 0.8742 |
+| NFCorpus | 0.3716 | 0.3735 | +0.002 (−0.001 to +0.005), Holm p = 0.48 | 0.3760 | 0.4266 |
+| FiQA-2018 | 0.4184 | 0.4211 | +0.003 (−0.001 to +0.007), Holm p = 0.48 | 0.4391 | 0.5308 |
+
+The ceiling is a perfect reranker of the same ten candidates: every judged
+document among them moved to the top, in grade order.
+
+1. **Within the budget, reranking doesn't measurably help.** Gains of 0.002 to
+   0.004, every interval including zero. Phase 0's claim that reranking would
+   beat the hybrid is not met at a cost this machine can afford, and this
+   README said it would report that.
+2. **The budget is what binds.** Every (query, document) pair is a full forward
+   pass at query time: about 10 ms at 128 tokens on four cores, twice that at
+   256. Phase 0's plan, the top 50 at full length, takes 2.8 seconds here, 11
+   times the budget. Three of the twelve candidate-and-length settings fit.
+3. **A better reranker does help, at eleven times the cost.**
+   gte-reranker-modernbert-base (150M) at the same setting adds 0.020 on SciFact
+   and 0.021 on FiQA (interval +0.010 to +0.031), and 0.005 on NFCorpus. Its p95
+   is 2.5 seconds.
+4. **Alone, the small reranker is worse than the hybrid**: −0.031 on SciFact,
+   −0.022 on FiQA, −0.069 on ArguAna, which was held out from every choice.
+   Blending its score with the fused one bounds the damage: on ArguAna the
+   shipped setting is +0.004, as elsewhere.
+5. **The room is in the reranker's judgement, not in retrieval.** The hybrid's
+   top 10 already holds relevant documents ranked too low: a perfect reranker
+   of them would reach 0.874 on SciFact. Rereading more raises that ceiling
+   (0.954 at 50 candidates), but the small reranker's score stays flat on the
+   hybrid's line. Recall@N is not that ceiling; it isn't on nDCG's scale.
+6. **The budget holds live.** Every test query through the shipped setting with
+   the budget on: p95 235 to 249 ms, served quality equal to the offline
+   evaluation. 41 of 1,271 queries (3%) ran over, by up to 92 ms: with one batch
+   of ten, a batch that starts slow can't be stopped.
+7. **Two runtimes fought over four cores.** After the dense search's matrix
+   product, NumPy's BLAS threads keep spinning, and the reranker took 173 ms
+   instead of 101 until NumPy was pinned to one thread.
+
+Full tables: [reports/phase4/rerank.md](reports/phase4/rerank.md); the live
+budget check: [reports/phase4/budget.md](reports/phase4/budget.md); latency of
+every setting: [reports/phase4/latency.json](reports/phase4/latency.json); the
+held-out dataset: [reports/phase4/transfer_arguana.md](reports/phase4/transfer_arguana.md);
+the worst losses: [SciFact](reports/phase4/losers_scifact.md),
+[NFCorpus](reports/phase4/losers_nfcorpus.md), [FiQA](reports/phase4/losers_fiqa.md).
+Write-up: [docs/design/04-rerank.md](docs/design/04-rerank.md).
 
 ## Phase 3 results
 
@@ -141,7 +200,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 151 tests, a few seconds, no network
+uv run pytest -q                              # 180 tests, a few seconds, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -152,6 +211,11 @@ uv run python -m memret.bench_embed              # embedding throughput and cach
 
 uv run python -m memret.evaluate_hybrid --dataset all   # Phase 3: needs Phase 1's tuning reports and Phase 2's vectors; under a minute
 uv run python -m memret.evaluate_transfer --dataset arguana   # Phase 3, held out: embeds ArguAna on the first run, about 10 minutes
+
+uv run python -m memret.bench_rerank --dataset all          # Phase 4: times every setting on this machine; about half an hour
+uv run python -m memret.evaluate_rerank --dataset all       # scores candidates once (hours, see below), chooses, tests
+uv run python -m memret.bench_rerank --check --dataset all  # every test query through the shipped setting, budget on
+uv run python -m memret.evaluate_rerank --held-out arguana  # Phase 4, held out: about 10 minutes
 ```
 
 Data is fetched from the BeIR datasets on the Hugging Face Hub at pinned
@@ -167,6 +231,14 @@ The first Phase 2 run embeds about 76,000 texts: documents, chunks and queries. 
 cores that takes about an hour; on an Apple-silicon Mac it is faster. Vectors
 go to a cache under `data/cache/`, written in shards, so an interrupted run
 resumes where it stopped and every later run skips the work.
+
+Phase 4's first evaluation reads about 295,000 (query, document) pairs through
+the small reranker and 18,700 through the larger one: about three hours on
+four CPU cores. Scores are cached the same way, so later runs take a minute.
+`evaluate_rerank --score-only` fills the cache for chosen datasets, splits and
+lengths, to share the work between machines. Run `bench_rerank` on the machine
+that will serve queries, with nothing else busy: the setting that can be
+chosen depends on its speed.
 
 ## How Phase 1 works
 
@@ -234,6 +306,36 @@ query ─┬─ BM25 scores, every document ─── top 100 ─┐
   once, as `hybrid.SHIPPED`, and a test fails if it disagrees with the choice in
   the committed report. It runs unchanged on a dataset held out from every choice.
 
+## How Phase 4 works
+
+```
+query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cross-encoder, in batches ─► 0.3·reranker + 0.7·fused ─► top k
+         10 ms    1 to 3 ms                                  [CLS] query [SEP] doc [SEP]   each min-max normalised
+                                                             about 22 ms per pair at 256 tokens
+                                                             before each batch: will it fit the time left?
+```
+
+- **Cross-encoder** (`rerank.py`): one forward pass per (query, document) pair,
+  the pair cut to a token budget, one logit out. Pinned to a commit of its
+  weights, like the embedding model. Scores are cached under (model, revision,
+  length, query, document), with each text's length hashed before it so no two
+  pairs can share a key.
+- **Blending** (`rerank.py`): the reranker's score and the fused score, each
+  min-max normalised over the candidates, mixed by a weight. Weight 0 is the
+  hybrid unchanged; ties keep the fused order.
+- **Time budget** (`rerank.py`): candidates are scored in batches in fused
+  order; before each batch, a cost model (milliseconds per token, fitted at
+  start-up on the serving machine) predicts whether it fits in the time left.
+  If not, only the candidates already scored are reordered, and the result
+  says how many.
+- **Measuring cost** (`bench_rerank.py`): every setting timed end to end on the
+  serving machine, written to `reports/phase4/latency.json`; the evaluation
+  reads it, so the choice can only pick what this machine can afford.
+- **Choosing and testing** (`evaluate_rerank.py`): 132 settings on development
+  queries, the best that fits the budget shipped as `rerank.SHIPPED`; test
+  queries scored once, against the ceiling a perfect reranker of the same
+  candidates would reach.
+
 ## Design decisions
 
 | Decision | Why | Alternative considered |
@@ -253,6 +355,11 @@ query ─┬─ BM25 scores, every document ─── top 100 ─┐
 | Fuse the union of each retriever's top list, rescoring every candidate with both | Both searches are exact, so no score is missing | Fuse each top list's own scores and impute the gaps |
 | One fusion setting for every dataset | A user's data has no judgements to tune on; per-dataset tuning didn't beat it on test | Tune per collection |
 | Read the ten worst losses per dataset, not only the averages | The averages say the hybrid wins; the losses say where and why it doesn't | Report means only |
+| Only settings whose measured p95 fits the budget can be chosen | A setting the serving machine can't afford isn't a result, it's a wish | Choose on quality, then hope it's fast enough |
+| Time every setting on the serving machine and feed the numbers into the choice | The same reranker is several times faster or slower elsewhere | Quote a benchmark from another machine |
+| Blend the reranker's score with the fused score | Alone, the small reranker is worse than the hybrid on every dataset; blended, its mistakes are bounded | Reranker's order alone, the textbook setup |
+| Stop between batches when the next won't fit, and reorder what was scored | Rereading fewer candidates is a smaller loss than not reranking at all | All or nothing |
+| The ceiling is a perfect reranker of the same candidates | Recall@N isn't on nDCG's scale, so it can't bound it | Phase 0's plan: Recall@50 |
 
 ## Repository layout
 
@@ -277,10 +384,14 @@ src/memret/
     hybrid.py      candidates from both retrievers, fused per query
     evaluate_hybrid.py  command: fusion settings on dev, hybrid against both retrievers, losers, hard queries
     evaluate_transfer.py  command: the shipped setting on a held-out dataset
-tests/             151 tests
+    rerank.py      cross-encoder, score cache, blending, cost model, budgeted search
+    bench_rerank.py     command: latency of every setting on this machine; the budget checked live
+    evaluate_rerank.py  command: reranking settings on dev, reranked against the hybrid, ceilings, hard queries
+tests/             180 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
+reports/phase4/    results written by the Phase 4 commands
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
 ```
@@ -299,6 +410,10 @@ docs/pr/           pull request descriptions
   rather than beating it.
 - Latency varies between runs on the same VM: the Phase 3 total's p95 came out between 3.2 and 4.9 ms
   over three runs. Single numbers in the reports are one run.
+- Phase 4's choice belongs to one machine. On a faster CPU more settings fit the budget; on a GPU the
+  larger reranker would. Its development queries are a sample of 200 per dataset, and the best settings
+  differ by less than the noise there.
+- The budget is a p95 target, not a hard deadline: 3% of test queries ran over it.
 
 ## Roadmap
 
@@ -307,7 +422,7 @@ docs/pr/           pull request descriptions
 | 1 | Evaluation harness, BM25 from scratch | Done |
 | 2 | Embeddings, embedding cache, exact and HNSW vector search | Done |
 | 3 | Rank fusion of keyword and vector results, failure analysis | Done |
-| 4 | Cross-encoder reranking under a latency budget | Next |
-| 5 | SQLite store, transactional outbox, deletes, crash tests | |
+| 4 | Cross-encoder reranking under a latency budget | Done |
+| 5 | SQLite store, transactional outbox, deletes, crash tests | Next |
 | 6 | Agent memory: fact extraction, deduplication, facts that change over time | |
 | 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | |
