@@ -18,7 +18,11 @@ dense = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+# matplotlib only draws the Phase 4 chart (reports/phase4/rerank.svg).
+dev = [
+    "matplotlib>=3.9",
+    "pytest>=8.0",
+]
 
 # On Linux, take torch's CPU-only build: the default one pulls in several GB of CUDA libraries.
 # macOS wheels on PyPI are already CPU (and Apple GPU) builds.
