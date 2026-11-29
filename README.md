@@ -200,7 +200,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 180 tests, a few seconds, no network
+uv run pytest -q                              # 185 tests, a few seconds, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -387,7 +387,7 @@ src/memret/
     rerank.py      cross-encoder, score cache, blending, cost model, budgeted search
     bench_rerank.py     command: latency of every setting on this machine; the budget checked live
     evaluate_rerank.py  command: reranking settings on dev, reranked against the hybrid, ceilings, hard queries
-tests/             180 tests
+tests/             185 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
