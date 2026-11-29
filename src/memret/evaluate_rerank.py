@@ -233,6 +233,29 @@ def p95_total(latency: dict, model: str, candidates: int, max_length: int,
     return max(r["total_ms"]["p95_ms"] for r in rows)
 
 
+def unmeasured(latency: dict, model: str, grid: list[RerankConfig], datasets: list[str]) -> list[str]:
+    """Every (dataset, setting) the choice needs a latency for and latency.json lacks, as readable lines."""
+    settings = sorted({(c.candidates, c.max_length) for c in grid if c.weight > 0})
+    return [f"{d}: top {n} at {length} tokens" for d in datasets for n, length in settings
+            if latency_row(latency, model, d, n, length) is None]
+
+
+def budget_p95s(latency: dict, model: str, grid: list[RerankConfig], datasets: list[str]) -> list[float]:
+    """The worst p95 over the datasets for every grid setting; refuses if any setting the choice needs is unmeasured.
+
+    An unmeasured setting would otherwise count as not fitting the budget, so an
+    interrupted or partial bench would change the choice without anyone being told.
+    """
+    missing = unmeasured(latency, model, grid, datasets)
+    if missing:
+        shown = "\n  ".join(missing[:12]) + (f"\n  ... and {len(missing) - 12} more" if len(missing) > 12 else "")
+        raise ValueError(f"{LATENCY_FILE} has no measurement for {len(missing)} setting(s) the choice needs:\n  "
+                         f"{shown}\nMeasure them on the serving machine (`uv run python -m memret.bench_rerank "
+                         f"--dataset <name>`) before choosing; an unmeasured setting would silently count as "
+                         f"not fitting the budget.")
+    return [p95_total(latency, model, c.candidates, c.max_length, datasets) for c in grid]
+
+
 # ----- the choice ------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -259,9 +282,13 @@ def choose(dev: dict[str, Scored], grid: list[RerankConfig], p95_ms: list[float 
     It receives development data only, so nothing from a test split can reach
     the decision. On a tie the earlier setting in the grid wins.
     """
+    unknown = [c.label() for c, p in zip(grid, p95_ms) if c.weight > 0 and p is None]
+    if unknown:
+        raise ValueError(f"no latency for {len(unknown)} reranking setting(s), e.g. {unknown[0]}; refusing to "
+                         "choose, since an unmeasured setting would silently count as not fitting the budget")
     scores = {name: np.array([dev_ndcg(s, c) for c in grid]) for name, s in dev.items()}
     average = np.mean(list(scores.values()), axis=0)
-    fits = np.array([c.weight == 0 or (p is not None and p <= BUDGET_MS) for c, p in zip(grid, p95_ms)])
+    fits = np.array([c.weight == 0 or p <= BUDGET_MS for c, p in zip(grid, p95_ms)])
     allowed = np.flatnonzero(fits)
     return Choice(grid, scores, p95_ms, budgeted=grid[int(allowed[np.argmax(average[allowed])])],
                   unbudgeted=grid[int(np.argmax(average))])
@@ -707,14 +734,15 @@ def main() -> None:
         return
 
     latency = load_latency()
+    grid = rerank_grid()
+    p95s = budget_p95s(latency, "minilm", grid, names)  # before any scoring: an incomplete bench stops here
     start = time.perf_counter()
     splits = {name: build_splits(name, args.data_dir, args.cache_dir) for name in names}
 
     # The protocol: every choice on development queries first; only then touch test.
     dev = {name: score_split(d, MINILM_L6, LENGTHS, DEPTH, args.score_dir, f"{name} dev")
            for name, (d, _) in splits.items()}
-    grid = rerank_grid()
-    choice = choose(dev, grid, [p95_total(latency, "minilm", c.candidates, c.max_length, names) for c in grid])
+    choice = choose(dev, grid, p95s)
     b, u = choice.budgeted, choice.unbudgeted
     average = choice.average()
     print(f"hybrid    average dev nDCG@10 {average[0]:.4f}", flush=True)
