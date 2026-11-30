@@ -1,0 +1,159 @@
+"""The store, its vector index and hybrid search, put together.
+
+    engine = Engine.open("memory.sqlite", "memory.index", BGE_SMALL, embed=embedder.encode)
+    owner = engine.store.owner("agent-42")
+    engine.put(owner, "file", "notes/2026-11.md", text)       # one transaction
+    engine.checkpoint()                                       # vector index catches up and is saved
+    hits = engine.search("where did we deploy?", query_vector, SHIPPED)
+
+Opening runs recovery (vector_store.recover) before anything else, so an engine
+that opened successfully is consistent with its database.
+
+Search is Phase 3's hybrid, with SQLite as the source: BM25 over the postings
+table, exact cosine over the vector index, the union of each one's top `depth`
+with both scores known for every candidate, then the same fusion. Over the same
+collection it returns exactly Phase 3's ranking (evaluate_store checks this on
+three datasets). Two things differ from Phase 3 because the data can now change:
+
+- A vector hit whose chunk was deleted is skipped before fusion, so it can
+  neither be returned nor take a candidate's place.
+- A chunk too new to be in the vector index yet still gets its true cosine, from
+  the vector stored with it in SQLite, so a lagging index changes no score.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import crashpoints
+from .chunking import chunk_spans
+from .embed import ModelSpec
+from .hybrid import CandidateSet, FusionConfig, fuse_scored, top_depth
+from .store import NewDocument, PutResult, ForgetResult, Store, StoredChunk
+from .text import DEFAULT, Analyzer
+from .vector_store import Recovery, VectorIndex, checkpoint, dense_candidates, recover
+
+Embed = Callable[[list[str]], np.ndarray]
+Chunker = Callable[[str], list[tuple[int, int]]]
+
+
+def whole(text: str) -> list[tuple[int, int]]:
+    """The default chunker: the whole text is one chunk, as the benchmark documents were in Phase 3."""
+    return [(0, len(text))]
+
+
+def word_chunker(max_words: int, overlap: int) -> Chunker:
+    """Phase 2's chunk boundaries over whitespace-separated words, for texts without a model tokenizer."""
+    import re
+
+    def chunk(text: str) -> list[tuple[int, int]]:
+        spans = [m.span() for m in re.finditer(r"\S+", text)] or [(0, len(text))]
+        return chunk_spans(text, spans, max_words, overlap)
+    return chunk
+
+
+@dataclass(frozen=True)
+class Hit:
+    chunk: StoredChunk
+    score: float  # the fused score
+
+
+class Engine:
+    def __init__(self, store: Store, index: VectorIndex, index_path: Path, embed: Embed,
+                 recovery: Recovery, *, k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT):
+        self.store, self.index, self.index_path, self.embed = store, index, Path(index_path), embed
+        self.recovery, self.k1, self.b, self.analyzer = recovery, k1, b, analyzer
+
+    @classmethod
+    def open(cls, db_path: str | Path, index_path: str | Path, model: ModelSpec, embed: Embed, *,
+             k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT, synchronous: str = "FULL",
+             fullfsync: bool | None = None) -> Engine:
+        crashpoints.hit("engine.open")
+        store = Store(db_path, model, analyzer=analyzer, synchronous=synchronous, fullfsync=fullfsync)
+        index, recovery = recover(store, Path(index_path))
+        return cls(store, index, Path(index_path), embed, recovery, k1=k1, b=b, analyzer=analyzer)
+
+    def close(self) -> None:
+        self.store.close()
+
+    # ----- writes ---------------------------------------------------------------------------------
+
+    def prepare(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> NewDocument:
+        """Chunk and embed, outside any transaction. Vectors already in SQLite are reused, not recomputed."""
+        spans = chunker(text)
+        texts = [text[a:b] for a, b in spans]
+        known = self.store.cached_vectors(texts)
+        todo = sorted({t for t in texts if t not in known})
+        if todo:
+            fresh = np.asarray(self.embed(todo), dtype=np.float32)
+            known.update(zip(todo, fresh))
+        vectors = np.vstack([known[t] for t in texts]).astype(np.float32)
+        return NewDocument(owner_id, source, external_id, text, spans, vectors)
+
+    def put(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> PutResult:
+        return self.store.put_document(self.prepare(owner_id, source, external_id, text, chunker))
+
+    def forget(self, owner_id: int, source: str, external_id: str, *, checkpoint_wal: bool = False) -> ForgetResult:
+        return self.store.forget(owner_id, source, external_id, checkpoint=checkpoint_wal)
+
+    def checkpoint(self) -> int:
+        """Bring the vector index up to date and save it. Returns how many outbox rows were applied."""
+        return checkpoint(self.store, self.index, self.index_path)
+
+    # ----- search ---------------------------------------------------------------------------------
+
+    def candidates(self, query_text: str, query_vector: np.ndarray, depth: int,
+                   owner_id: int | None = None) -> CandidateSet:
+        """Phase 3's candidate set, built from the store: docs are chunk ids, ascending."""
+        b_ids, b_scores = self.store.bm25_arrays(self.analyzer(query_text), self.k1, self.b)
+        if owner_id is not None and len(b_ids):
+            mine = np.isin(b_ids, np.fromiter(self.store.live(b_ids.tolist(), owner_id), dtype=np.int64))
+            b_ids, b_scores = b_ids[mine], b_scores[mine]
+        b_top = b_ids[top_depth(b_scores, depth, positive_only=True)] if len(b_ids) else b_ids
+        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id)
+
+        docs = np.union1d(b_top, d_top).astype(np.int64)
+        ranks = np.full((2, len(docs)), np.inf)
+        for r, ranked in enumerate((b_top, d_top)):
+            ranks[r, np.searchsorted(docs, ranked)] = np.arange(1, len(ranked) + 1)
+        dense = np.empty(len(docs), dtype=np.float32)
+        pos = np.searchsorted(self.index.ids, docs)
+        found = (pos < len(self.index.ids)) & (self.index.ids[np.minimum(pos, len(self.index.ids) - 1)] == docs) \
+            if len(self.index.ids) else np.zeros(len(docs), dtype=bool)
+        dense[found] = all_dense[pos[found]]
+        if not found.all():  # newer than the vector index: score it from the vector stored in SQLite
+            ids, vecs = self.store.vectors(docs[~found].tolist())
+            fresh = dict(zip(ids.tolist(), (np.asarray(query_vector, dtype=np.float32) @ vecs.T).tolist()))
+            dense[~found] = [fresh.get(int(c), -1.0) for c in docs[~found]]
+        at = np.searchsorted(b_ids, docs)
+        hit = (at < len(b_ids)) & (b_ids[np.minimum(at, max(len(b_ids) - 1, 0))] == docs) if len(b_ids) \
+            else np.zeros(len(docs), dtype=bool)
+        bm = np.zeros(len(docs))
+        bm[hit] = b_scores[at[hit]]
+        scores = np.vstack([bm, dense.astype(np.float64)])
+        return CandidateSet(docs, scores, ranks, depth)
+
+    def search(self, query_text: str, query_vector: np.ndarray, config: FusionConfig, k: int = 10,
+               owner_id: int | None = None) -> list[Hit]:
+        ids, fused = fuse_scored(self.candidates(query_text, query_vector, config.depth, owner_id), config, k)
+        stored = self.store.chunks(ids.tolist())
+        return [Hit(stored[int(c)], float(s)) for c, s in zip(ids, fused) if int(c) in stored]
+
+
+def ingest_corpus(engine: Engine, owner_id: int, external_ids: Sequence[str], texts: Sequence[str],
+                  vectors: np.ndarray, *, batch: int = 500) -> float:
+    """Bulk-load a benchmark corpus, one chunk per document, in transactions of `batch` documents.
+
+    Vectors are given (from Phase 2's cache), so nothing is embedded. Returns seconds taken.
+    """
+    import time
+    start = time.perf_counter()
+    for s in range(0, len(texts), batch):
+        docs = [NewDocument(owner_id, "corpus", external_ids[i], texts[i], [(0, len(texts[i]))], vectors[i:i + 1])
+                for i in range(s, min(s + batch, len(texts)))]
+        engine.store.put_documents(docs)
+    return time.perf_counter() - start
