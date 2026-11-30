@@ -270,7 +270,10 @@ class Store:
         fullfsync = synchronous in ("FULL", "EXTRA") if fullfsync is None else fullfsync
         self.path, self.model, self.analyzer = Path(path), model, analyzer
         self.con = sqlite3.connect(self.path, isolation_level=None)  # we issue BEGIN and COMMIT ourselves
-        self.con.execute("PRAGMA journal_mode = WAL")
+        mode = self.con.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if mode.lower() != "wal":  # e.g. a file system without shared memory; every durability argument assumes WAL
+            self.con.close()
+            raise RuntimeError(f"{self.path}: SQLite would not use WAL mode here (got {mode!r})")
         self.con.execute(f"PRAGMA synchronous = {synchronous}")
         self.con.execute(f"PRAGMA fullfsync = {'ON' if fullfsync else 'OFF'}")
         self.con.execute(f"PRAGMA checkpoint_fullfsync = {'ON' if fullfsync else 'OFF'}")
@@ -341,7 +344,8 @@ class Store:
                 crashpoints.hit(f"{crash_label}.written")
             self.con.execute("COMMIT")
         except BaseException:
-            self.con.execute("ROLLBACK")
+            if self.con.in_transaction:  # some errors (a full disk at COMMIT) have already rolled it back
+                self.con.execute("ROLLBACK")
             raise
         finally:
             self._in_txn = False

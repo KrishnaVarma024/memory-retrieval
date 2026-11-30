@@ -51,7 +51,6 @@ from pathlib import Path
 import numpy as np
 
 from . import crashpoints
-from .cache import _fsync_dir
 from .hybrid import top_depth
 from .store import Store
 
@@ -153,7 +152,7 @@ class VectorIndex:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         crashpoints.hit("index.save.replaced")
-        _fsync_dir(path.parent)
+        _full_fsync_dir(path.parent)
         self.saved = self.applied
 
     @classmethod
@@ -177,6 +176,17 @@ class VectorIndex:
         index.saved = index.applied
         return index
 
+
+def _full_fsync_dir(folder: Path) -> None:
+    """Make a rename durable: flush the folder that records it, with F_FULLFSYNC where there is one."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:  # not every platform can open a folder
+        return
+    try:
+        full_fsync(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
