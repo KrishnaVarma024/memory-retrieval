@@ -1,0 +1,596 @@
+"""The durable store: one SQLite file is the only source of truth.
+
+Phases 1 to 4 rebuilt every index in memory on each run. From here on,
+documents, chunks, the keyword index, embeddings and a log of pending
+vector-index work live in one SQLite database. Everything else (the in-memory
+vector index, any cache) is derived from it and can be rebuilt from it. When
+SQLite and anything else disagree, SQLite wins.
+
+One write is one transaction. Storing a document inserts the document, its
+chunks, their keyword-index postings, their embeddings and an outbox row
+("add these chunks to the vector index"), then commits. Either all of it is on
+disk or none of it is. The vector index is not updated inside the transaction:
+a worker applies outbox rows afterwards (vector_store.py). That gap is safe
+because a search looks every vector hit up in SQLite and drops the ones whose
+chunk is gone, so a lagging index can miss a new chunk for a moment but can
+never return a deleted one.
+
+    put_document:  BEGIN IMMEDIATE ─ document ─ chunks ─ postings ─ embeddings ─ outbox(index) ─ COMMIT
+    forget:        BEGIN IMMEDIATE ─ postings out ─ embeddings out ─ chunks out ─ document out ─ outbox(unindex) ─ COMMIT
+
+Decisions worth knowing (docs/design/05-storage.md has the alternatives):
+
+- The keyword index is our own postings table, not SQLite's FTS5. FTS5's BM25
+  has fixed parameters and its own tokenizer; measured, its top 10 equals our
+  BM25's for 5% of SciFact queries, 21% of NFCorpus's and 1 of 648 FiQA's
+  (reports/phase5/fts5.md). Postings scored with Phase 1's formula reproduce
+  Phase 3 exactly.
+- Chunk and outbox ids use AUTOINCREMENT, so an id is never reused. Without it,
+  SQLite can hand a deleted chunk's id to a new chunk, and a vector index that
+  hasn't yet removed the old vector would think the new chunk is already indexed.
+- Embeddings are content-addressed with reference counts: identical text shares
+  one vector, and a vector is deleted when its last chunk is.
+- Embedding happens before BEGIN, never inside: a transaction holds the one
+  write lock, and slow work inside it would block every other writer.
+- secure_delete is on, so a deleted row's bytes are overwritten, not just
+  unlinked; forget() can also checkpoint the write-ahead log, where an old copy
+  of the page would otherwise survive.
+- synchronous=FULL with fullfsync: a commit returns only after the log is on
+  the disk itself. On macOS plain fsync() stops at the drive's cache, which a
+  power cut empties; F_FULLFSYNC flushes it too. Linux ignores the setting.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+import unicodedata
+from collections import Counter
+from itertools import chain
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import crashpoints
+from .embed import ModelSpec
+from .text import DEFAULT, Analyzer
+
+SCHEMA_VERSION = 1
+SOURCES = ("file", "chat", "memory", "corpus")
+
+SCHEMA = """
+CREATE TABLE owners (
+  id          INTEGER PRIMARY KEY,
+  external_id TEXT NOT NULL UNIQUE,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE documents (
+  id           INTEGER PRIMARY KEY,
+  owner_id     INTEGER NOT NULL REFERENCES owners(id),
+  source       TEXT NOT NULL CHECK (source IN ('file', 'chat', 'memory', 'corpus')),
+  external_id  TEXT NOT NULL,
+  content_hash TEXT NOT NULL,           -- sha256 of the NFC-normalised text
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  UNIQUE (owner_id, source, external_id) -- one live version per document
+);
+
+CREATE TABLE chunks (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: see the module docstring
+  document_id INTEGER NOT NULL REFERENCES documents(id),
+  owner_id    INTEGER NOT NULL REFERENCES owners(id),  -- copied so filters need no join
+  ordinal     INTEGER NOT NULL,
+  start_char  INTEGER NOT NULL,
+  end_char    INTEGER NOT NULL CHECK (end_char >= start_char),
+  text        TEXT NOT NULL,
+  text_hash   TEXT NOT NULL,
+  n_terms     INTEGER NOT NULL CHECK (n_terms >= 0),  -- analysed length, for BM25
+  UNIQUE (document_id, ordinal)
+);
+CREATE INDEX chunks_owner ON chunks(owner_id);
+
+-- The keyword index: for every term, the chunks containing it and how often.
+CREATE TABLE terms (
+  id   INTEGER PRIMARY KEY,
+  term TEXT NOT NULL UNIQUE,
+  df   INTEGER NOT NULL CHECK (df > 0)    -- a term no chunk contains is deleted, not kept at 0
+);
+CREATE TABLE postings (
+  term_id  INTEGER NOT NULL REFERENCES terms(id),
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+  tf       INTEGER NOT NULL CHECK (tf > 0),
+  n_terms  INTEGER NOT NULL,              -- the chunk's length, copied so scoring needs no join
+  PRIMARY KEY (term_id, chunk_id)
+) WITHOUT ROWID;
+CREATE INDEX postings_chunk ON postings(chunk_id);
+CREATE TABLE collection_stats (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  chunks      INTEGER NOT NULL,
+  nonempty    INTEGER NOT NULL,           -- chunks with at least one term: BM25's N
+  total_terms INTEGER NOT NULL
+);
+INSERT INTO collection_stats VALUES (1, 0, 0, 0);
+
+CREATE TABLE embedding_models (
+  id       INTEGER PRIMARY KEY,
+  name     TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  dim      INTEGER NOT NULL CHECK (dim > 0),
+  status   TEXT NOT NULL CHECK (status IN ('backfilling', 'active', 'retired')),
+  UNIQUE (name, revision)
+);
+-- A rowid table on purpose: in a WITHOUT ROWID table a row over ~1 KB (a 384-d vector is 1.5 KB)
+-- spills into an overflow page of its own, which made this table 3x the size of its vectors.
+CREATE TABLE embedding_cache (
+  key       TEXT PRIMARY KEY,             -- sha256(fingerprint, NUL, text), as in Phase 2's cache
+  model_id  INTEGER NOT NULL REFERENCES embedding_models(id),
+  vector    BLOB NOT NULL,                -- float32 x dim
+  ref_count INTEGER NOT NULL CHECK (ref_count > 0)
+);
+CREATE TABLE chunk_embeddings (
+  chunk_id  INTEGER NOT NULL REFERENCES chunks(id),
+  model_id  INTEGER NOT NULL REFERENCES embedding_models(id),
+  cache_key TEXT NOT NULL REFERENCES embedding_cache(key),
+  PRIMARY KEY (chunk_id, model_id)
+) WITHOUT ROWID;
+
+-- Work the vector index still has to do, in the order it happened.
+CREATE TABLE outbox (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  op         TEXT NOT NULL CHECK (op IN ('index', 'unindex')),
+  payload    TEXT NOT NULL,               -- JSON: {"chunks": [ids]}
+  created_at TEXT NOT NULL,
+  done_at    TEXT
+);
+CREATE INDEX outbox_pending ON outbox(id) WHERE done_at IS NULL;
+"""
+
+
+def content_hash(text: str) -> str:
+    """Identity of a text: the same characters, in any Unicode normal form, hash the same."""
+    return hashlib.sha256(unicodedata.normalize("NFC", text).encode("utf-8")).hexdigest()
+
+
+def cache_key(fingerprint: str, text: str) -> str:
+    """The key Phase 2's file cache uses, as hex, so its vectors can be carried over."""
+    return hashlib.sha256(fingerprint.encode("utf-8") + b"\x00" + text.encode("utf-8")).hexdigest()
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+@dataclass(frozen=True)
+class PutResult:
+    document_id: int
+    status: str  # "inserted", "unchanged" or "replaced"
+    chunk_ids: tuple[int, ...]  # the document's chunks after the call
+    removed: tuple[int, ...] = ()  # chunks of the old version, for "replaced"
+
+
+@dataclass(frozen=True)
+class ForgetResult:
+    document_id: int | None  # None: there was no such document
+    removed: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class StoredChunk:
+    id: int
+    document_id: int
+    owner_id: int
+    ordinal: int
+    start_char: int
+    end_char: int
+    text: str
+    external_id: str
+
+
+@dataclass(frozen=True)
+class OutboxRow:
+    id: int
+    op: str
+    chunks: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class NewDocument:
+    """One document to store: its text, the character span of each chunk, and one vector per chunk."""
+
+    owner_id: int
+    source: str
+    external_id: str
+    text: str
+    spans: Sequence[tuple[int, int]]
+    vectors: np.ndarray
+
+
+class Store:
+    """The SQLite database behind the memory framework. One connection, one thread."""
+
+    def __init__(self, path: str | Path, model: ModelSpec, *, analyzer: Analyzer = DEFAULT,
+                 synchronous: str = "FULL", secure_delete: bool = True, fullfsync: bool | None = None):
+        """fullfsync: on macOS, plain fsync() leaves the write in the drive's cache, where a power cut
+        loses it; F_FULLFSYNC flushes the cache too. Default: on whenever synchronous is FULL or EXTRA.
+        Elsewhere SQLite ignores it."""
+        if synchronous not in ("OFF", "NORMAL", "FULL", "EXTRA"):
+            raise ValueError(f"unknown synchronous mode {synchronous!r}")
+        fullfsync = synchronous in ("FULL", "EXTRA") if fullfsync is None else fullfsync
+        self.path, self.model, self.analyzer = Path(path), model, analyzer
+        self.con = sqlite3.connect(self.path, isolation_level=None)  # we issue BEGIN and COMMIT ourselves
+        self.con.execute("PRAGMA journal_mode = WAL")
+        self.con.execute(f"PRAGMA synchronous = {synchronous}")
+        self.con.execute(f"PRAGMA fullfsync = {'ON' if fullfsync else 'OFF'}")
+        self.con.execute(f"PRAGMA checkpoint_fullfsync = {'ON' if fullfsync else 'OFF'}")
+        self.con.execute("PRAGMA foreign_keys = ON")
+        self.con.execute(f"PRAGMA secure_delete = {'ON' if secure_delete else 'OFF'}")
+        self.con.execute("PRAGMA busy_timeout = 5000")
+        self._in_txn = False
+        self._txn_terms: dict[str, int] = {}  # terms this transaction inserted or looked up
+        self._txn_dropped: set[str] = set()  # terms this transaction deleted
+        self._term_ids: dict[str, int] = {}  # committed term -> id, filled lazily
+        self._migrate()
+        self.model_id = self._register_model(model)
+
+    def close(self) -> None:
+        self.con.close()
+
+    # ----- schema ---------------------------------------------------------------------------------
+
+    def _migrate(self) -> None:
+        version = self.con.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        if version != 0:
+            raise RuntimeError(f"{self.path} has schema version {version}; this code knows {SCHEMA_VERSION}")
+        with self._write():
+            for statement in SCHEMA.split(";\n"):
+                if statement.strip():
+                    self.con.execute(statement)
+            self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _register_model(self, model: ModelSpec) -> int:
+        row = self.con.execute("SELECT id, dim FROM embedding_models WHERE name = ? AND revision = ?",
+                               (model.fingerprint, model.revision)).fetchone()
+        if row is not None:
+            if row[1] != model.dim:
+                raise ValueError(f"{model.fingerprint} is registered with dim {row[1]}, not {model.dim}")
+            return row[0]
+        with self._write():
+            cur = self.con.execute("INSERT INTO embedding_models(name, revision, dim, status) VALUES (?, ?, ?, 'active')",
+                                   (model.fingerprint, model.revision, model.dim))
+        return cur.lastrowid
+
+    # ----- transactions ---------------------------------------------------------------------------
+
+    @contextmanager
+    def _write(self, crash_label: str = "") -> Iterator[None]:
+        """One write transaction. IMMEDIATE takes the write lock up front, so it can't fail halfway on a busy lock."""
+        if self._in_txn:
+            raise RuntimeError("transactions don't nest")
+        self.con.execute("BEGIN IMMEDIATE")
+        self._in_txn = True
+        added: dict[str, int] = {}
+        removed: set[str] = set()
+        self._txn_terms, self._txn_dropped = added, removed
+        try:
+            yield
+            if crash_label:
+                crashpoints.hit(f"{crash_label}.written")
+            self.con.execute("COMMIT")
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        finally:
+            self._in_txn = False
+            self._txn_terms, self._txn_dropped = {}, set()
+        # Only now are the term ids real: a rolled-back transaction's new terms never existed.
+        self._term_ids.update(added)
+        for term in removed:
+            self._term_ids.pop(term, None)
+        if crash_label:
+            crashpoints.hit(f"{crash_label}.committed")
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        """A read transaction: every SELECT inside sees the same snapshot, even if another connection commits meanwhile."""
+        if self._in_txn:
+            yield
+            return
+        self.con.execute("BEGIN")
+        self._in_txn = True
+        try:
+            yield
+        finally:
+            self.con.execute("COMMIT")
+            self._in_txn = False
+
+    # ----- writes ---------------------------------------------------------------------------------
+
+    def owner(self, external_id: str) -> int:
+        """The owner's id, created on first use."""
+        row = self.con.execute("SELECT id FROM owners WHERE external_id = ?", (external_id,)).fetchone()
+        if row is not None:
+            return row[0]
+        with self._write():
+            cur = self.con.execute("INSERT INTO owners(external_id, created_at) VALUES (?, ?)", (external_id, _now()))
+        return cur.lastrowid
+
+    def put_document(self, doc: NewDocument) -> PutResult:
+        """Store one document in one transaction. Same text again: nothing changes. New text: replaced atomically."""
+        return self.put_documents([doc])[0]
+
+    def put_documents(self, docs: Sequence[NewDocument]) -> list[PutResult]:
+        """Several documents in one transaction: all of them, or none. For bulk loading."""
+        for doc in docs:
+            self._validate(doc)
+        crashpoints.hit("store.put.begin")
+        results = []
+        with self._write("store.put"):
+            for doc in docs:
+                results.append(self._put(doc))
+        return results
+
+    def _validate(self, doc: NewDocument) -> None:
+        if doc.source not in SOURCES:
+            raise ValueError(f"unknown source {doc.source!r}; choose from {SOURCES}")
+        if not doc.spans:
+            raise ValueError("a document needs at least one chunk")
+        if np.shape(doc.vectors) != (len(doc.spans), self.model.dim):
+            raise ValueError(f"need one {self.model.dim}-d vector per chunk, got {np.shape(doc.vectors)}")
+        for a, b in doc.spans:
+            if not 0 <= a <= b <= len(doc.text):
+                raise ValueError(f"chunk span {(a, b)} is outside a text of {len(doc.text)} characters")
+
+    def _put(self, doc: NewDocument) -> PutResult:
+        h, now = content_hash(doc.text), _now()
+        row = self.con.execute("SELECT id, content_hash FROM documents WHERE owner_id = ? AND source = ? AND external_id = ?",
+                               (doc.owner_id, doc.source, doc.external_id)).fetchone()
+        if row is not None and row[1] == h:
+            ids = [r[0] for r in self.con.execute("SELECT id FROM chunks WHERE document_id = ? ORDER BY ordinal", (row[0],))]
+            return PutResult(row[0], "unchanged", tuple(ids))
+        removed: list[int] = []
+        if row is None:
+            doc_id = self.con.execute(
+                "INSERT INTO documents(owner_id, source, external_id, content_hash, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (doc.owner_id, doc.source, doc.external_id, h, now, now)).lastrowid
+        else:
+            doc_id = row[0]
+            removed = self._remove_chunks(doc_id)
+            self.con.execute("UPDATE documents SET content_hash = ?, updated_at = ? WHERE id = ?", (h, now, doc_id))
+            self._outbox("unindex", removed)
+        ids = self._add_chunks(doc_id, doc)
+        self._outbox("index", ids)
+        return PutResult(doc_id, "inserted" if row is None else "replaced", tuple(ids), tuple(removed))
+
+    def forget(self, owner_id: int, source: str, external_id: str, *, checkpoint: bool = False) -> ForgetResult:
+        """Delete a document and everything derived from it, in one transaction.
+
+        checkpoint=True then copies the write-ahead log into the database and
+        truncates it, so the deleted text no longer survives in the log either.
+        """
+        crashpoints.hit("store.forget.begin")
+        with self._write("store.forget"):
+            row = self.con.execute("SELECT id FROM documents WHERE owner_id = ? AND source = ? AND external_id = ?",
+                                   (owner_id, source, external_id)).fetchone()
+            if row is None:
+                return ForgetResult(None)
+            removed = self._remove_chunks(row[0])
+            self.con.execute("DELETE FROM documents WHERE id = ?", (row[0],))
+            self._outbox("unindex", removed)
+        if checkpoint:
+            self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return ForgetResult(row[0], tuple(removed))
+
+    def _outbox(self, op: str, chunk_ids: Sequence[int]) -> None:
+        if chunk_ids:
+            self.con.execute("INSERT INTO outbox(op, payload, created_at) VALUES (?, ?, ?)",
+                             (op, json.dumps({"chunks": list(chunk_ids)}), _now()))
+
+    def _add_chunks(self, doc_id: int, doc: NewDocument) -> list[int]:
+        ids, nonempty, total = [], 0, 0
+        vectors = np.asarray(doc.vectors, dtype=np.float32)
+        for ordinal, ((a, b), vector) in enumerate(zip(doc.spans, vectors)):
+            text = doc.text[a:b]
+            terms = self.analyzer(text)
+            chunk_id = self.con.execute(
+                "INSERT INTO chunks(document_id, owner_id, ordinal, start_char, end_char, text, text_hash, n_terms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (doc_id, doc.owner_id, ordinal, a, b, text, content_hash(text), len(terms))).lastrowid
+            ids.append(chunk_id)
+            counts = Counter(terms)
+            term_ids, new = self._ensure_terms(list(counts))
+            self.con.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(term_ids[t],) for t in counts if t not in new])
+            self.con.executemany("INSERT INTO postings(term_id, chunk_id, tf, n_terms) VALUES (?, ?, ?, ?)",
+                                 [(term_ids[t], chunk_id, tf, len(terms)) for t, tf in counts.items()])
+            nonempty += bool(terms)
+            total += len(terms)
+            key = cache_key(self.model.fingerprint, text)
+            self.con.execute("INSERT INTO embedding_cache(key, model_id, vector, ref_count) VALUES (?, ?, ?, 1) "
+                             "ON CONFLICT(key) DO UPDATE SET ref_count = ref_count + 1",
+                             (key, self.model_id, vector.tobytes()))
+            self.con.execute("INSERT INTO chunk_embeddings(chunk_id, model_id, cache_key) VALUES (?, ?, ?)",
+                             (chunk_id, self.model_id, key))
+        self.con.execute("UPDATE collection_stats SET chunks = chunks + ?, nonempty = nonempty + ?, "
+                         "total_terms = total_terms + ? WHERE id = 1", (len(ids), nonempty, total))
+        return ids
+
+    def _ensure_terms(self, terms: list[str]) -> tuple[dict[str, int], set[str]]:
+        """Ids for these terms, and which of them are new. A new term is inserted with df 1 (CHECK df > 0)."""
+        out, missing, new = {}, [], set()
+        for t in terms:
+            i = self._txn_terms.get(t)
+            if i is None and t not in self._txn_dropped:
+                i = self._term_ids.get(t)
+            if i is None:
+                missing.append(t)
+            else:
+                out[t] = i
+        for start in range(0, len(missing), 500):
+            part = missing[start:start + 500]
+            found = dict(self.con.execute(f"SELECT term, id FROM terms WHERE term IN ({','.join('?' * len(part))})", part))
+            for t in part:
+                if t not in found:
+                    found[t] = self.con.execute("INSERT INTO terms(term, df) VALUES (?, 1)", (t,)).lastrowid
+                    new.add(t)
+                self._txn_terms[t] = found[t]
+                self._txn_dropped.discard(t)
+                out[t] = found[t]
+        return out, new
+
+    def _remove_chunks(self, doc_id: int) -> list[int]:
+        rows = self.con.execute("SELECT id, n_terms FROM chunks WHERE document_id = ? ORDER BY id", (doc_id,)).fetchall()
+        if not rows:
+            return []
+        ids = [r[0] for r in rows]
+        marks = ",".join("?" * len(ids))
+        term_ids = [r[0] for r in self.con.execute(f"SELECT term_id FROM postings WHERE chunk_id IN ({marks})", ids)]
+        self.con.execute(f"DELETE FROM postings WHERE chunk_id IN ({marks})", ids)
+        for term_id, n in Counter(term_ids).items():
+            left = self.con.execute("UPDATE terms SET df = df - ? WHERE id = ? AND df > ? RETURNING df", (n, term_id, n)).fetchone()
+            if left is None:  # no chunk contains it any more: the term itself goes, so deleted text leaves no trace
+                term = self.con.execute("DELETE FROM terms WHERE id = ? RETURNING term", (term_id,)).fetchone()[0]
+                self._txn_dropped.add(term)
+                self._txn_terms.pop(term, None)
+        keys = [r[0] for r in self.con.execute(f"SELECT cache_key FROM chunk_embeddings WHERE chunk_id IN ({marks})", ids)]
+        self.con.execute(f"DELETE FROM chunk_embeddings WHERE chunk_id IN ({marks})", ids)
+        for key, n in Counter(keys).items():
+            left = self.con.execute("UPDATE embedding_cache SET ref_count = ref_count - ? WHERE key = ? AND ref_count > ? "
+                                    "RETURNING ref_count", (n, key, n)).fetchone()
+            if left is None:
+                self.con.execute("DELETE FROM embedding_cache WHERE key = ?", (key,))
+        self.con.execute(f"DELETE FROM chunks WHERE id IN ({marks})", ids)
+        nonempty = sum(1 for _, n in rows if n > 0)
+        self.con.execute("UPDATE collection_stats SET chunks = chunks - ?, nonempty = nonempty - ?, "
+                         "total_terms = total_terms - ? WHERE id = 1", (len(ids), nonempty, sum(n for _, n in rows)))
+        return ids
+
+    # ----- reads ----------------------------------------------------------------------------------
+
+    def cached_vectors(self, texts: Sequence[str]) -> dict[str, np.ndarray]:
+        """Stored vectors for whichever of these texts already have one, keyed by text."""
+        keys = {cache_key(self.model.fingerprint, t): t for t in texts}
+        out = {}
+        items = list(keys)
+        for start in range(0, len(items), 500):
+            part = items[start:start + 500]
+            for key, blob in self.con.execute(
+                    f"SELECT key, vector FROM embedding_cache WHERE key IN ({','.join('?' * len(part))})", part):
+                out[keys[key]] = np.frombuffer(blob, dtype=np.float32)
+        return out
+
+    def stats(self) -> dict[str, int]:
+        chunks, nonempty, total = self.con.execute("SELECT chunks, nonempty, total_terms FROM collection_stats").fetchone()
+        return {"chunks": chunks, "nonempty": nonempty, "total_terms": total}
+
+    def bm25_scores(self, query_terms: Sequence[str], k1: float, b: float) -> dict[int, float]:
+        """bm25_arrays as a dict: chunk id -> score, for matching chunks only."""
+        ids, scores = self.bm25_arrays(query_terms, k1, b)
+        return dict(zip(ids.tolist(), scores.tolist()))
+
+    def bm25_arrays(self, query_terms: Sequence[str], k1: float, b: float) -> tuple[np.ndarray, np.ndarray]:
+        """Every matching chunk's BM25 score, by Phase 1's formula and in Phase 1's order of operations.
+
+        Returns (chunk ids ascending, scores). The same arithmetic, element by
+        element and term by term, as BM25.scores over the same collection: each
+        chunk's score starts at 0.0 and gets each query term's weight added in the
+        same order, so the scores are identical to the last bit, not just close.
+        Chunks sharing no term with the query are absent (score 0).
+        """
+        parts = []
+        with self.read():
+            n, total = self.con.execute("SELECT nonempty, total_terms FROM collection_stats").fetchone()
+            if n == 0:
+                return np.empty(0, dtype=np.int64), np.empty(0)
+            avg_len = total / n
+            for term, qtf in Counter(query_terms).items():
+                row = self.con.execute("SELECT id, df FROM terms WHERE term = ?", (term,)).fetchone()
+                if row is None:
+                    continue
+                post = self.con.execute("SELECT chunk_id, tf, n_terms FROM postings WHERE term_id = ? ORDER BY chunk_id",
+                                        (row[0],)).fetchall()
+                flat = np.fromiter(chain.from_iterable(post), dtype=np.int64, count=3 * len(post)).reshape(-1, 3)
+                tf, dl = flat[:, 1].astype(np.float64), flat[:, 2].astype(np.float64)
+                idf = np.log1p((n - row[1] + 0.5) / (row[1] + 0.5))
+                weights = idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avg_len))
+                parts.append((flat[:, 0], qtf * weights))
+        if not parts:
+            return np.empty(0, dtype=np.int64), np.empty(0)
+        ids = np.unique(np.concatenate([p[0] for p in parts]))
+        scores = np.zeros(len(ids))
+        for chunk_ids, w in parts:  # a term names each chunk once, so this += never loses an update
+            scores[np.searchsorted(ids, chunk_ids)] += w
+        return ids, scores
+
+    def live(self, chunk_ids: Sequence[int], owner_id: int | None = None) -> set[int]:
+        """Which of these chunks still exist (and belong to owner_id, if given)."""
+        out: set[int] = set()
+        ids = list(chunk_ids)
+        for start in range(0, len(ids), 500):
+            part = ids[start:start + 500]
+            sql = f"SELECT id FROM chunks WHERE id IN ({','.join('?' * len(part))})"
+            args: list = list(part)
+            if owner_id is not None:
+                sql += " AND owner_id = ?"
+                args.append(owner_id)
+            out.update(r[0] for r in self.con.execute(sql, args))
+        return out
+
+    def chunks(self, chunk_ids: Sequence[int]) -> dict[int, StoredChunk]:
+        """The stored chunks among these ids, with their document's external id. Missing ids are simply absent."""
+        out = {}
+        ids = list(chunk_ids)
+        for start in range(0, len(ids), 500):
+            part = ids[start:start + 500]
+            for row in self.con.execute(
+                    "SELECT c.id, c.document_id, c.owner_id, c.ordinal, c.start_char, c.end_char, c.text, d.external_id "
+                    f"FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id IN ({','.join('?' * len(part))})", part):
+                out[row[0]] = StoredChunk(*row)
+        return out
+
+    def vectors(self, chunk_ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+        """(ids, vectors) for those of these chunks that still exist, in id order."""
+        found: dict[int, np.ndarray] = {}
+        ids = list(chunk_ids)
+        for start in range(0, len(ids), 500):
+            part = ids[start:start + 500]
+            for chunk_id, blob in self.con.execute(
+                    "SELECT ce.chunk_id, ec.vector FROM chunk_embeddings ce JOIN embedding_cache ec ON ec.key = ce.cache_key "
+                    f"WHERE ce.model_id = ? AND ce.chunk_id IN ({','.join('?' * len(part))})", [self.model_id, *part]):
+                found[chunk_id] = np.frombuffer(blob, dtype=np.float32)
+        order = sorted(found)
+        mat = np.vstack([found[i] for i in order]) if order else np.empty((0, self.model.dim), dtype=np.float32)
+        return np.array(order, dtype=np.int64), mat
+
+    def snapshot_vectors(self) -> tuple[np.ndarray, np.ndarray, int]:
+        """Every chunk's vector, and the last outbox id, from one consistent snapshot: what a rebuild starts from."""
+        with self.read():
+            rows = self.con.execute(
+                "SELECT ce.chunk_id, ec.vector FROM chunk_embeddings ce JOIN embedding_cache ec ON ec.key = ce.cache_key "
+                "WHERE ce.model_id = ? ORDER BY ce.chunk_id", (self.model_id,)).fetchall()
+            last = self.last_outbox_id()
+        ids = np.array([r[0] for r in rows], dtype=np.int64)
+        mat = (np.vstack([np.frombuffer(r[1], dtype=np.float32) for r in rows]) if rows
+               else np.empty((0, self.model.dim), dtype=np.float32))
+        return ids, mat, last
+
+    def last_outbox_id(self) -> int:
+        """The highest outbox id ever issued (AUTOINCREMENT remembers it even if rows are deleted)."""
+        row = self.con.execute("SELECT seq FROM sqlite_sequence WHERE name = 'outbox'").fetchone()
+        return row[0] if row else 0
+
+    def outbox_after(self, after_id: int, limit: int = 10_000) -> list[OutboxRow]:
+        rows = self.con.execute("SELECT id, op, payload FROM outbox WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit))
+        return [OutboxRow(i, op, tuple(json.loads(p)["chunks"])) for i, op, p in rows]
+
+    def mark_done(self, up_to: int) -> None:
+        """Record that the vector index durably includes every outbox row up to this id. Informational:
+        recovery trusts the index file's own record, never done_at."""
+        with self._write():
+            self.con.execute("UPDATE outbox SET done_at = ? WHERE id <= ? AND done_at IS NULL", (_now(), up_to))
