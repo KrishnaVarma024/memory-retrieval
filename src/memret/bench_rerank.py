@@ -155,8 +155,17 @@ def check(name: str, root: Path, cache_root: Path, part: tuple[int, int] = (1, 1
             "config": SHIPPED.label(), "cost_model": asdict(cost)}
 
 
+def _part_number(path: Path) -> int:
+    """i from a part file named <dataset>-part<i>of<n>.json, so part 10 sorts after part 9."""
+    return int(path.stem.rsplit("-part", 1)[1].split("of")[0])
+
+
 def check_summary(name: str, parts: list[dict], qrels) -> dict:
-    """Pool the parts of one dataset's check into its served quality and latency."""
+    """Pool the parts of one dataset's check into its served quality and latency.
+
+    Each part is its own process and fits its own cost model at start-up, so
+    every part's model is reported, in part order, with how many queries it served.
+    """
     run = {q: docs for p in parts for q, docs in p["run"].items()}
     statuses, timings, reranked = defaultdict(int), defaultdict(list), []
     for p in parts:
@@ -167,7 +176,9 @@ def check_summary(name: str, parts: list[dict], qrels) -> dict:
         reranked += p["reranked"]
     ndcg = float(evaluate(run, qrels).mean()["nDCG@10"])
     out = {"dataset": name, "queries": len(run), "config": parts[0]["config"], "budget_ms": BUDGET_MS,
-           "cost_model": parts[0]["cost_model"], "statuses": dict(statuses),
+           "cost_models": [{"part": f"{k} of {len(parts)}", "queries": len(p["queries"]), **p["cost_model"]}
+                           for k, p in enumerate(parts, 1)],
+           "statuses": dict(statuses),
            "reranked_candidates": {"mean": float(np.mean(reranked)), "min": int(np.min(reranked))},
            "over_budget": int(np.sum(np.array(timings["total_ms"]) > BUDGET_MS)),
            **{key: latency_summary(np.array(v)) for key, v in timings.items()}, "served_nDCG@10": ndcg}
@@ -175,6 +186,12 @@ def check_summary(name: str, parts: list[dict], qrels) -> dict:
     print(f"{name:9} {dict(statuses)}; total p50 {t['p50_ms']:.1f} ms, p95 {t['p95_ms']:.1f} ms, "
           f"max {t['max_ms']:.1f} ms; nDCG@10 as served {ndcg:.4f}", flush=True)
     return out
+
+
+def _model_text(m: dict, several: bool) -> str:
+    text = (f"{m['per_token_ms']:.4f} ms a token" if m["fixed_ms"] == 0
+            else f"{m['fixed_ms']:.1f} ms + {m['per_token_ms']:.4f} ms a token")
+    return text + (f" (part {m['part']})" if several else "")
 
 
 def budget_markdown(results: dict, offline: dict[str, float]) -> str:
@@ -194,7 +211,10 @@ def budget_markdown(results: dict, offline: dict[str, float]) -> str:
                      f"| {r['total_ms']['max_ms']:.1f} ms | {r['served_nDCG@10']:.4f} "
                      f"| {offline.get(name, float('nan')):.4f} |")
     mach = first.get("machine", {})
-    lines += ["", f"Machine: {mach.get('platform', '?')}, {mach.get('cpus', '?')} CPUs.", ""]
+    models = "; ".join(f"{name} " + ", ".join(_model_text(m, len(r["cost_models"]) > 1) for m in r["cost_models"])
+                       for name, r in results.items())
+    lines += ["", f"Machine: {mach.get('platform', '?')}, {mach.get('cpus', '?')} CPUs.", "",
+              f"Cost models, fitted at start-up by each part of the check: {models}.", ""]
     return "\n".join(lines)
 
 
@@ -234,7 +254,7 @@ def main() -> None:
             write_json(parts_dir / f"{name}-part{i}of{n}.json", check(name, args.data_dir, args.cache_dir, (i, n)))
         results = {}
         for name in SOURCES:  # pool every dataset whose parts are all present
-            found = sorted(parts_dir.glob(f"{name}-part*of*.json"))
+            found = sorted(parts_dir.glob(f"{name}-part*of*.json"), key=_part_number)
             if not found:
                 continue
             total = int(found[0].stem.rsplit("of", 1)[1])

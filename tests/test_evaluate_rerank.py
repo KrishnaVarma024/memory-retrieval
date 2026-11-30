@@ -81,8 +81,8 @@ def test_the_budget_limits_the_choice():
     assert (choice.budgeted.candidates, choice.budgeted.max_length) == (10, 128)
     assert choice.unbudgeted.candidates > 10  # the oracle scores reward reaching d11, beyond the top 10
     assert choice.fits(choice.budgeted) and not choice.fits(choice.unbudgeted)
-    unmeasured = er.choose(dev, grid, [None] * len(grid))
-    assert unmeasured.budgeted.weight == 0  # nothing measured fits, so the hybrid ships unreranked
+    with pytest.raises(ValueError, match="refusing to choose"):
+        er.choose(dev, grid, [None] * len(grid))  # unmeasured is not "too slow": no choice at all
 
 
 # ----- the protocol -------------------------------------------------------------------------------------------
@@ -96,6 +96,46 @@ def toy_latency():
     rows = [row(n, length) for n in er.CANDIDATES for length in er.LENGTHS]
     return {"machine": {"platform": "test", "cpus": 1}, "torch_threads": 1,
             "models": {"minilm": {"datasets": {name: {"rows": rows} for name in SOURCES}}}}
+
+
+def test_every_grid_setting_gets_the_worst_p95_over_the_datasets():
+    grid = er.rerank_grid()
+    p95 = er.budget_p95s(toy_latency(), "minilm", grid, list(SOURCES))
+    assert len(p95) == len(grid)
+    assert all(p == (100.0 if (c.candidates, c.max_length) == (10, 128) else 5_000.0) for c, p in zip(grid, p95))
+
+
+def test_an_unmeasured_setting_stops_the_choice_and_is_named():
+    latency = toy_latency()
+    fiqa = latency["models"]["minilm"]["datasets"]["fiqa"]
+    fiqa["rows"] = [r for r in fiqa["rows"] if (r["candidates"], r["max_length"]) != (50, 512)]
+    with pytest.raises(ValueError, match="1 setting") as err:
+        er.budget_p95s(latency, "minilm", er.rerank_grid(), list(SOURCES))
+    assert "fiqa: top 50 at 512 tokens" in str(err.value)
+    del latency["models"]["minilm"]["datasets"]["nfcorpus"]  # a dataset never benched at all
+    with pytest.raises(ValueError, match="13 setting") as err:
+        er.budget_p95s(latency, "minilm", er.rerank_grid(), list(SOURCES))
+    assert "nfcorpus: top 10 at 128 tokens" in str(err.value) and "1 more" in str(err.value)
+
+
+def test_main_refuses_an_incomplete_bench_before_scoring_anything(monkeypatch, tmp_path):
+    def incomplete():
+        latency = toy_latency()
+        rows = latency["models"]["minilm"]["datasets"]["scifact"]["rows"]
+        rows.pop()
+        return latency
+
+    def never(*args, **kwargs):
+        raise AssertionError("nothing should be built or scored before the latencies are complete")
+
+    monkeypatch.setattr(er, "load_latency", incomplete)
+    monkeypatch.setattr(er, "build_splits", never)
+    monkeypatch.setattr(er, "reranker_scores", never)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["evaluate_rerank", "--dataset", "all"])
+    with pytest.raises(ValueError, match="scifact: top 50 at 512 tokens"):
+        er.main()
+    assert not (tmp_path / "reports").exists()
 
 
 def test_main_reranks_no_test_query_before_every_choice_is_fixed(monkeypatch, tmp_path):

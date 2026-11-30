@@ -9,3 +9,5 @@ Every test query, one at a time, through the shipped setting (top 10, 256 tokens
 | fiqa | 648 | 648 | 0 | 0 | 32 | 235.0 ms | 249.0 ms | 306.8 ms | 0.4211 | 0.4211 |
 
 Machine: Linux-6.8.0-149-generic-aarch64-with-glibc2.35, 4 CPUs.
+
+Cost models, fitted at start-up by each part of the check: scifact 0.0830 ms a token; nfcorpus 0.0819 ms a token; fiqa 0.0839 ms a token (part 1 of 2), 0.0847 ms a token (part 2 of 2).

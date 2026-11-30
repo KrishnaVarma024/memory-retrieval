@@ -4,10 +4,14 @@
     "queries": 300,
     "config": "top 10, 256 tokens, reranker weight 0.3",
     "budget_ms": 250.0,
-    "cost_model": {
-      "fixed_ms": 0.0,
-      "per_token_ms": 0.082959
-    },
+    "cost_models": [
+      {
+        "part": "1 of 1",
+        "queries": 300,
+        "fixed_ms": 0.0,
+        "per_token_ms": 0.082959
+      }
+    ],
     "statuses": {
       "reranked": 299,
       "not_reranked": 1
@@ -57,10 +61,14 @@
     "queries": 323,
     "config": "top 10, 256 tokens, reranker weight 0.3",
     "budget_ms": 250.0,
-    "cost_model": {
-      "fixed_ms": 0.0,
-      "per_token_ms": 0.081942
-    },
+    "cost_models": [
+      {
+        "part": "1 of 1",
+        "queries": 323,
+        "fixed_ms": 0.0,
+        "per_token_ms": 0.081942
+      }
+    ],
     "statuses": {
       "reranked": 323
     },
@@ -109,10 +117,20 @@
     "queries": 648,
     "config": "top 10, 256 tokens, reranker weight 0.3",
     "budget_ms": 250.0,
-    "cost_model": {
-      "fixed_ms": 0.0,
-      "per_token_ms": 0.083911
-    },
+    "cost_models": [
+      {
+        "part": "1 of 2",
+        "queries": 324,
+        "fixed_ms": 0.0,
+        "per_token_ms": 0.083911
+      },
+      {
+        "part": "2 of 2",
+        "queries": 324,
+        "fixed_ms": 0.0,
+        "per_token_ms": 0.084676
+      }
+    ],
     "statuses": {
       "reranked": 648
     },
