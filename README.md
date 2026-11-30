@@ -5,13 +5,71 @@ keyword search, vector search, rank fusion, reranking, a crash-safe store, and
 memories that stay correct as facts change. Every result in this README comes
 from a command in the repository.
 
-**Status: Phase 4 of 7.** An evaluation harness and BM25 written from scratch
+**Status: Phase 5 of 7.** An evaluation harness and BM25 written from scratch
 (Phase 1); dense retrieval with an embedding model, a content-addressed
 embedding cache, a chunker, exact vector search and HNSW (Phase 2); hybrid
-retrieval that fuses the two, with its worst losses read by hand (Phase 3); and
+retrieval that fuses the two, with its worst losses read by hand (Phase 3);
 cross-encoder reranking under a latency budget, measured on the machine that
-serves (Phase 4). Each is checked against a published reference or the
-previous phase's numbers before anything is built on top.
+serves (Phase 4); and a crash-safe SQLite store with deletes, killed 1,000
+times without losing or resurrecting anything (Phase 5). Each is checked
+against a published reference or the previous phase's numbers before anything
+is built on top.
+
+## Phase 5 results
+
+Documents, chunks, the keyword index and embeddings now live in one SQLite
+file, written one transaction per document. The vector index is derived from
+it through a transactional outbox, and a search never returns a chunk SQLite no
+longer has, even when the index hasn't caught up.
+
+**The gate: a writer killed 1,000 times at random, and 100 times at the ten
+most dangerous points in the code. Problems found after recovery: 0.**
+
+| Kills | Last named point the process passed before dying | Problems after recovery |
+| --- | --- | --- |
+| 1,000 at random moments, 238,454 operations acknowledged in between | inside or just after a put: 585; a forget: 132; the vector index's apply and save: 131; recovery: 83; start-up: 69 | 0 |
+| 100 aimed, 10 at each of 10 points | between writing and committing, just after committing (puts and forgets); after applying outbox rows; between writing the index file and renaming it; after renaming; inside recovery | 0 |
+
+| Dataset | Test queries | Same candidates, scores and ranks as Phase 3 | nDCG@10, store | Phase 3 | Search p50 / p95, store | In memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| SciFact | 300 | 300 | 0.741351 | 0.741351 | 2.5 / 4.9 ms | 0.3 / 0.4 ms |
+| NFCorpus | 323 | 323 | 0.371551 | 0.371551 | 0.5 / 1.7 ms | 0.2 / 0.2 ms |
+| FiQA-2018 | 648 | 648 | 0.418359 | 0.418359 | 23.7 / 55.3 ms | 2.7 / 3.4 ms |
+
+1. **Nothing lost, nothing resurrected.** After every kill the store is
+   reopened and everything derived is recounted: the documents must be the
+   acknowledged state (plus, at most, the one operation in flight), no
+   forgotten text may be in a table, either index or a search result, and
+   postings, frequencies, reference counts and the vector index must equal a
+   recount from the chunk text. The checker is itself tested: three kinds of
+   deliberate damage, each caught.
+2. **Rankings match Phase 3 to the last bit**, not approximately: every
+   candidate's BM25 and cosine score is identical on 1,271 test queries. That
+   took computing BM25 in Phase 1's exact order of floating-point additions,
+   and loading documents in corpus order so ties break the same way.
+3. **FTS5 was measured and rejected.** Phase 0 planned SQLite's FTS5 for keyword
+   search. Its top 10 equals our BM25's for 16 of 300 SciFact queries and 1 of
+   648 FiQA queries: fixed k1 and b, another idf, another tokenizer. Its
+   quality isn't worse; it just can't reproduce Phase 3. The store keeps its
+   own postings table instead.
+4. **The price is search speed.** On FiQA the store is nine times slower than
+   the in-memory searcher, because it reads every posting of every query term
+   as a row. Its 55 ms at p95 no longer leaves room for Phase 4's reranking
+   inside the 250 ms budget on FiQA.
+5. **Durability costs 1.7 ms a commit; the slow tail is the checkpoint.**
+   `synchronous=FULL` takes a one-document put from 0.5–0.7 ms to 2.1–2.5 ms
+   at the median. The p95 of about 20 ms, in every mode, is SQLite's automatic
+   WAL checkpoint running inside whichever commit fills the log; with it off,
+   p95 is under 5 ms.
+6. **Deleted means deleted.** `secure_delete` overwrites a forgotten chunk's
+   bytes, and `forget(checkpoint=True)` empties the write-ahead log; a test
+   searches both files for the bytes and finds nothing (and finds them with
+   `secure_delete` off).
+
+Full tables: [reports/phase5/store.md](reports/phase5/store.md); crash tests:
+[reports/phase5/crash.md](reports/phase5/crash.md); FTS5:
+[reports/phase5/fts5.md](reports/phase5/fts5.md).
+Write-up: [docs/design/05-storage.md](docs/design/05-storage.md).
 
 ## Phase 4 results
 
@@ -200,7 +258,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 185 tests, a few seconds, no network
+uv run pytest -q                              # 259 tests, a few seconds, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -216,6 +274,10 @@ uv run python -m memret.bench_rerank --dataset all          # Phase 4: times eve
 uv run python -m memret.evaluate_rerank --dataset all       # scores candidates once (hours, see below), chooses, tests
 uv run python -m memret.bench_rerank --check --dataset all  # every test query through the shipped setting, budget on
 uv run python -m memret.evaluate_rerank --held-out arguana  # Phase 4, held out: about 10 minutes
+
+uv run python -m memret.fts5_check --dataset all      # Phase 5: FTS5 against our BM25; under a minute
+uv run python -m memret.evaluate_store                # the store against Phase 3, and its costs; a few minutes
+uv run python -m memret.crash --kills 1000            # the crash gate: about 15 minutes, resumable
 ```
 
 Data is fetched from the BeIR datasets on the Hugging Face Hub at pinned
@@ -231,6 +293,11 @@ The first Phase 2 run embeds about 76,000 texts: documents, chunks and queries. 
 cores that takes about an hour; on an Apple-silicon Mac it is faster. Vectors
 go to a cache under `data/cache/`, written in shards, so an interrupted run
 resumes where it stopped and every later run skips the work.
+
+`evaluate_store` builds its stores under `runs/store/` (FiQA's is 290 MB) and
+deletes them at the end. It can also run a part at a time (`--part`, see its
+help) where one command may only run for a few minutes. `crash` keeps its state
+in `runs/crash/state.json` and resumes where it stopped.
 
 Phase 4's first evaluation reads about 295,000 (query, document) pairs through
 the small reranker and 18,700 through the larger one: about three hours on
@@ -336,6 +403,37 @@ query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cro
   queries scored once, against the ceiling a perfect reranker of the same
   candidates would reach.
 
+## How Phase 5 works
+
+```
+put:     chunk + embed (no lock) ─ BEGIN ─ document, chunks, postings, embeddings, outbox("index") ─ COMMIT
+forget:  BEGIN ─ postings, embeddings (by reference count), chunks, document out; outbox("unindex") ─ COMMIT
+worker:  outbox rows after the index's last one ─ apply in memory ─ save the file atomically ─ mark done
+search:  BM25 over postings ─┐
+         cosine over index ──┼─ skip chunks SQLite no longer has ─ union ─ fuse (Phase 3) ─ top k
+open:    load index file ─ replay the outbox after it ─ (missing, damaged, foreign: rebuild from SQLite)
+```
+
+- **Store** (`store.py`): one SQLite file, the only source of truth. WAL mode,
+  `synchronous=FULL` with `fullfsync`, foreign keys, `secure_delete`. One
+  document per transaction; the same text again changes nothing; a new text
+  replaces the old atomically. Embeddings are content-addressed with reference
+  counts. Chunk and outbox ids are never reused.
+- **Keyword index** (`store.py`): our own postings table with document
+  frequencies and collection statistics kept in the same transaction, scored
+  with Phase 1's formula in Phase 1's order of operations.
+- **Vector index** (`vector_store.py`): exact search in memory, rows in chunk-id
+  order, saved by write-then-rename with a checksum. The file records the last
+  outbox row it includes; recovery replays the rest. Replay is idempotent.
+- **Search** (`engine.py`): Phase 3's candidates and fusion over chunk ids. A
+  vector hit whose chunk is gone is skipped before it can take a candidate's
+  place; a chunk newer than the index gets its cosine from SQLite.
+- **Crash tests** (`crashpoints.py`, `crash.py`): a child process works through
+  a seeded sequence of puts, repeats, forgets and checkpoints, acknowledging
+  each; the parent kills it, recovers, and recounts everything. Named crash
+  points let a test die exactly between writing and committing, between
+  writing and renaming the index file, inside recovery, and so on.
+
 ## Design decisions
 
 | Decision | Why | Alternative considered |
@@ -360,6 +458,11 @@ query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cro
 | Blend the reranker's score with the fused score | Alone, the small reranker is worse than the hybrid on every dataset; blended, its mistakes are bounded | Reranker's order alone, the textbook setup |
 | Stop between batches when the next won't fit, and reorder what was scored | Rereading fewer candidates is a smaller loss than not reranking at all | All or nothing |
 | The ceiling is a perfect reranker of the same candidates | Recall@N isn't on nDCG's scale, so it can't bound it | Phase 0's plan: Recall@50 |
+| SQLite is the only source of truth; the vector index is derived through an outbox | Two stores can't commit together; with an outbox, a crash leaves only work to redo, never a disagreement | Write both and hope |
+| Filter vector hits through SQLite before fusion | A lagging index then can't return, or take a place for, a deleted chunk | Delete from the index synchronously |
+| Our own postings table | The gate is Phase 3's exact rankings; FTS5 matched our top 10 for 1 of 648 FiQA queries | FTS5, as Phase 0 planned |
+| `AUTOINCREMENT` chunk ids | A reused id lets a stale vector answer for new text | SQLite's default rowids |
+| Kill the process 1,000 times and recount everything after each | Crash bugs live in rare interleavings that unit tests don't reach | Reason about it and test the happy path |
 
 ## Repository layout
 
@@ -387,18 +490,32 @@ src/memret/
     rerank.py      cross-encoder, score cache, blending, cost model, budgeted search
     bench_rerank.py     command: latency of every setting on this machine; the budget checked live
     evaluate_rerank.py  command: reranking settings on dev, reranked against the hybrid, ceilings, hard queries
-tests/             185 tests
+    store.py       the SQLite store: documents, chunks, postings, embeddings, outbox; BM25 over postings
+    vector_store.py     the vector index derived from it: atomic saves, replay, recovery
+    engine.py      store and vector index together; Phase 3's hybrid search over them
+    crashpoints.py named points where a crash can be forced
+    crash.py       command: kill a writer 1,000 times, recover, check nothing was lost or came back
+    fts5_check.py  command: SQLite's FTS5 against our BM25
+    evaluate_store.py   command: the store against Phase 3 on three datasets, and what it costs
+tests/             259 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
 reports/phase4/    results written by the Phase 4 commands
+reports/phase5/    results written by the Phase 5 commands
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
 ```
 
 ## Limitations
 
-- Indexes live in memory and are rebuilt on every run; only embeddings are cached. Persistence comes in Phase 5.
+- Phases 1 to 4's commands still build their indexes in memory from the benchmark files; the store
+  (Phase 5) is what an agent's memory will use.
+- The crash tests kill a process; they don't cut the power. Data the OS had accepted but not yet
+  written to disk is not tested (that needs LazyFS or similar). The crash run used an x86 container.
+- One writer process per store. Concurrent readers are possible with WAL but untested.
+- The store's keyword search is nine times slower than in memory on FiQA, which squeezes Phase 4's budget.
+- The outbox is never pruned, and BM25 statistics are shared by every owner in a store.
 - English only. The tokenizer approximates Lucene's Unicode word-break rules with a regular expression.
 - Timings come from a 4-CPU Linux virtual machine on an Apple-silicon MacBook.
   They show the order of magnitude, not a tuned benchmark. Part of FiQA's
@@ -423,6 +540,6 @@ docs/pr/           pull request descriptions
 | 2 | Embeddings, embedding cache, exact and HNSW vector search | Done |
 | 3 | Rank fusion of keyword and vector results, failure analysis | Done |
 | 4 | Cross-encoder reranking under a latency budget | Done |
-| 5 | SQLite store, transactional outbox, deletes, crash tests | Next |
-| 6 | Agent memory: fact extraction, deduplication, facts that change over time | |
+| 5 | SQLite store, transactional outbox, deletes, crash tests | Done |
+| 6 | Agent memory: fact extraction, deduplication, facts that change over time | Next |
 | 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | |
