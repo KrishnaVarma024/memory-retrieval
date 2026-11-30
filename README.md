@@ -22,13 +22,14 @@ file, written one transaction per document. The vector index is derived from
 it through a transactional outbox, and a search never returns a chunk SQLite no
 longer has, even when the index hasn't caught up.
 
-**The gate: a writer killed 1,000 times at random, and 100 times at the ten
-most dangerous points in the code. Problems found after recovery: 0.**
+**The gate: a writer killed 1,000 times at random, and 120 times at the twelve
+most dangerous points in the code. Problems found after recovery: 0.** (Re-run
+after the code review's fixes; the first run, before them, was also clean.)
 
 | Kills | Last named point the process passed before dying | Problems after recovery |
 | --- | --- | --- |
-| 1,000 at random moments, 238,454 operations acknowledged in between | inside or just after a put: 585; a forget: 132; the vector index's apply and save: 131; recovery: 83; start-up: 69 | 0 |
-| 100 aimed, 10 at each of 10 points | between writing and committing, just after committing (puts and forgets); after applying outbox rows; between writing the index file and renaming it; after renaming; inside recovery | 0 |
+| 1,000 at random moments, 216,043 operations acknowledged in between | inside or just after a put: 504; a forget: 119; an erase between saving the index and truncating the log: 105; the vector index's apply, save and prune: 141; recovery: 73; start-up: 58 | 0 |
+| 120 aimed, 10 at each of 12 points | between writing and committing, just after committing (puts, forgets and outbox prunes); after applying outbox rows; between writing the index file and renaming it; after renaming; after saving; inside recovery | 0 |
 
 | Dataset | Test queries | Same candidates, scores and ranks as Phase 3 | nDCG@10, store | Phase 3 | Search p50 / p95, store | In memory |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -41,8 +42,9 @@ most dangerous points in the code. Problems found after recovery: 0.**
    acknowledged state (plus, at most, the one operation in flight), no
    forgotten text may be in a table, either index or a search result, and
    postings, frequencies, reference counts and the vector index must equal a
-   recount from the chunk text. The checker is itself tested: three kinds of
-   deliberate damage, each caught.
+   recount from the chunk text, and the index file on disk must equal the
+   recovered index. The checker is itself tested: four kinds of deliberate
+   damage, each caught.
 2. **Rankings match Phase 3 to the last bit**, not approximately: every
    candidate's BM25 and cosine score is identical on 1,271 test queries. That
    took computing BM25 in Phase 1's exact order of floating-point additions,
@@ -258,7 +260,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 259 tests, a few seconds, no network
+uv run pytest -q                              # 277 tests, a few seconds, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -408,23 +410,32 @@ query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cro
 ```
 put:     chunk + embed (no lock) ─ BEGIN ─ document, chunks, postings, embeddings, outbox("index") ─ COMMIT
 forget:  BEGIN ─ postings, embeddings (by reference count), chunks, document out; outbox("unindex") ─ COMMIT
-worker:  outbox rows after the index's last one ─ apply in memory ─ save the file atomically ─ mark done
+worker:  outbox rows after the index's last one ─ apply in memory ─ save the file atomically ─ prune those rows
 search:  BM25 over postings ─┐
          cosine over index ──┼─ skip chunks SQLite no longer has ─ union ─ fuse (Phase 3) ─ top k
-open:    load index file ─ replay the outbox after it ─ (missing, damaged, foreign: rebuild from SQLite)
+open:    lock ─ load index file ─ check its history ─ replay the outbox after it ─ save ─ prune
+         (missing, damaged, foreign, another history, needs pruned rows: rebuild from SQLite)
+erase:   forget ─ index catches up and is saved ─ outbox pruned ─ WAL folded in and truncated (checked)
 ```
 
 - **Store** (`store.py`): one SQLite file, the only source of truth. WAL mode,
   `synchronous=FULL` with `fullfsync`, foreign keys, `secure_delete`. One
   document per transaction; the same text again changes nothing; a new text
   replaces the old atomically. Embeddings are content-addressed with reference
-  counts. Chunk and outbox ids are never reused.
+  counts. Chunk and outbox ids are never reused; every outbox row carries a
+  random nonce, and rows the saved index includes are pruned.
 - **Keyword index** (`store.py`): our own postings table with document
   frequencies and collection statistics kept in the same transaction, scored
   with Phase 1's formula in Phase 1's order of operations.
 - **Vector index** (`vector_store.py`): exact search in memory, rows in chunk-id
   order, saved by write-then-rename with a checksum. The file records the last
-  outbox row it includes; recovery replays the rest. Replay is idempotent.
+  outbox row it includes, by id and nonce; recovery checks that it belongs to
+  this database's history and replays the rest. Replay is idempotent and
+  ordered, and refuses to cross a gap.
+- **Erasure** (`engine.py`): `forget(erase=True)` removes every copy this store
+  controls before returning: the vector from the index file, the outbox row,
+  and old pages from the write-ahead log. One engine per store, enforced by a
+  lock.
 - **Search** (`engine.py`): Phase 3's candidates and fusion over chunk ids. A
   vector hit whose chunk is gone is skipped before it can take a candidate's
   place; a chunk newer than the index gets its cosine from SQLite.
@@ -461,7 +472,9 @@ open:    load index file ─ replay the outbox after it ─ (missing, damaged, f
 | SQLite is the only source of truth; the vector index is derived through an outbox | Two stores can't commit together; with an outbox, a crash leaves only work to redo, never a disagreement | Write both and hope |
 | Filter vector hits through SQLite before fusion | A lagging index then can't return, or take a place for, a deleted chunk | Delete from the index synchronously |
 | Our own postings table | The gate is Phase 3's exact rankings; FTS5 matched our top 10 for 1 of 648 FiQA queries | FTS5, as Phase 0 planned |
-| `AUTOINCREMENT` chunk ids | A reused id lets a stale vector answer for new text | SQLite's default rowids |
+| `AUTOINCREMENT` chunk and outbox ids | A reused chunk id lets a stale vector score new text until the index catches up; a reused outbox id would never be applied | SQLite's default rowids |
+| The index file records the nonce of its last outbox row, not just its id | A restored database reuses ids for different work; only the nonce tells "behind" from "another history" | Trust the id |
+| Erasure as an option, not the default | It rewrites the whole index file; bulk deletes shouldn't pay that per document | Erase on every forget |
 | Kill the process 1,000 times and recount everything after each | Crash bugs live in rare interleavings that unit tests don't reach | Reason about it and test the happy path |
 
 ## Repository layout
@@ -497,7 +510,7 @@ src/memret/
     crash.py       command: kill a writer 1,000 times, recover, check nothing was lost or came back
     fts5_check.py  command: SQLite's FTS5 against our BM25
     evaluate_store.py   command: the store against Phase 3 on three datasets, and what it costs
-tests/             259 tests
+tests/             277 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
@@ -513,9 +526,10 @@ docs/pr/           pull request descriptions
   (Phase 5) is what an agent's memory will use.
 - The crash tests kill a process; they don't cut the power. Data the OS had accepted but not yet
   written to disk is not tested (that needs LazyFS or similar). The crash run used an x86 container.
-- One writer process per store. Concurrent readers are possible with WAL but untested.
+- One writer process per store, enforced by a lock. Concurrent readers are possible with WAL but untested.
+- Erasure reaches the store's own files, not backups or blocks the file system freed.
 - The store's keyword search is nine times slower than in memory on FiQA, which squeezes Phase 4's budget.
-- The outbox is never pruned, and BM25 statistics are shared by every owner in a store.
+- BM25 statistics and deduplicated vectors are shared by every owner in a store.
 - English only. The tokenizer approximates Lucene's Unicode word-break rules with a regular expression.
 - Timings come from a 4-CPU Linux virtual machine on an Apple-silicon MacBook.
   They show the order of magnitude, not a tuned benchmark. Part of FiQA's
