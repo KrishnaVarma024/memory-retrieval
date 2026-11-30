@@ -1,0 +1,489 @@
+{
+  "machine": {
+    "platform": "Linux-6.8.0-149-generic-aarch64-with-glibc2.35",
+    "machine": "aarch64",
+    "python": "3.12.15",
+    "numpy": "2.5.5",
+    "cpus": 4
+  },
+  "sqlite": "3.53.1",
+  "datasets": {
+    "scifact": {
+      "parity": {
+        "documents": 5183,
+        "queries": 300,
+        "bm25": {
+          "k1": 1.2,
+          "b": 0.75
+        },
+        "fusion": "convex tmm, alpha 0.95, depth 100",
+        "same_candidates": 300,
+        "same_scores": 300,
+        "same_ranks": 300,
+        "same_top_10": 300,
+        "largest_score_difference": 0.0,
+        "nDCG@10": 0.741351,
+        "nDCG@10_phase3_report": 0.741351,
+        "matches_report": true,
+        "ingest": {
+          "seconds": 2.582409,
+          "docs_per_s": 2007.040776,
+          "index_build_s": 0.056231
+        },
+        "size": {
+          "database_mb": 36.492188,
+          "tables_mb": {
+            "embedding_cache": 10.152344,
+            "chunks": 10.0,
+            "postings": 7.679688,
+            "postings_chunk": 5.519531,
+            "documents": 0.671875,
+            "terms": 0.511719,
+            "sqlite_autoindex_terms_1": 0.449219,
+            "chunk_embeddings": 0.417969,
+            "sqlite_autoindex_embedding_cache_1": 0.40625,
+            "outbox": 0.40625,
+            "sqlite_autoindex_documents_1": 0.128906,
+            "sqlite_autoindex_chunks_1": 0.066406,
+            "chunks_owner": 0.050781,
+            "sqlite_sequence": 0.003906,
+            "sqlite_schema": 0.003906,
+            "sqlite_autoindex_owners_1": 0.003906,
+            "sqlite_autoindex_embedding_models_1": 0.003906,
+            "owners": 0.003906,
+            "outbox_pending": 0.003906,
+            "embedding_models": 0.003906,
+            "collection_stats": 0.003906
+          },
+          "index_file_mb": 7.632006,
+          "corpus_text_mb": 7.418025,
+          "postings": 511061,
+          "terms": 28914
+        },
+        "search_ms": {
+          "store": {
+            "n": 300,
+            "p50_ms": 2.520772,
+            "p95_ms": 4.872586,
+            "max_ms": 6.314
+          },
+          "in_memory": {
+            "n": 300,
+            "p50_ms": 0.325083,
+            "p95_ms": 0.408885,
+            "max_ms": 4.181708
+          }
+        }
+      },
+      "writes": {
+        "NORMAL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 0.637229,
+            "p95_ms": 20.614475,
+            "max_ms": 25.51
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 0.555917,
+            "p95_ms": 20.317139,
+            "max_ms": 23.379958
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.035538
+          }
+        },
+        "FULL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.388917,
+            "p95_ms": 18.967323,
+            "max_ms": 26.697041
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.012958,
+            "p95_ms": 18.55264,
+            "max_ms": 21.541416
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.020336
+          }
+        },
+        "FULL + F_FULLFSYNC": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.242521,
+            "p95_ms": 19.106633,
+            "max_ms": 21.827709
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.064979,
+            "p95_ms": 18.736691,
+            "max_ms": 20.025125
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.022508
+          }
+        },
+        "FULL + F_FULLFSYNC, no auto-checkpoint": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.486063,
+            "p95_ms": 4.214206,
+            "max_ms": 10.085542
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.335979,
+            "p95_ms": 4.817421,
+            "max_ms": 11.079417
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.028281
+          }
+        }
+      },
+      "recovery": {
+        "index_current": {
+          "seconds": 0.00954,
+          "how": "loaded",
+          "replayed": 0
+        },
+        "index_200_behind": {
+          "seconds": 0.034978,
+          "how": "loaded",
+          "replayed": 200
+        },
+        "index_missing": {
+          "seconds": 0.032078,
+          "how": "rebuilt: no index file",
+          "replayed": 0
+        }
+      }
+    },
+    "nfcorpus": {
+      "parity": {
+        "documents": 3633,
+        "queries": 323,
+        "bm25": {
+          "k1": 1.5,
+          "b": 0.5
+        },
+        "fusion": "convex tmm, alpha 0.95, depth 100",
+        "same_candidates": 323,
+        "same_scores": 323,
+        "same_ranks": 323,
+        "same_top_10": 323,
+        "largest_score_difference": 0.0,
+        "nDCG@10": 0.371551,
+        "nDCG@10_phase3_report": 0.371551,
+        "matches_report": true,
+        "ingest": {
+          "seconds": 1.795249,
+          "docs_per_s": 2023.674991,
+          "index_build_s": 0.034831
+        },
+        "size": {
+          "database_mb": 26.785156,
+          "tables_mb": {
+            "chunks": 7.378906,
+            "embedding_cache": 7.039062,
+            "postings": 5.886719,
+            "postings_chunk": 4.195312,
+            "documents": 0.476562,
+            "terms": 0.390625,
+            "sqlite_autoindex_terms_1": 0.335938,
+            "chunk_embeddings": 0.296875,
+            "outbox": 0.289062,
+            "sqlite_autoindex_embedding_cache_1": 0.285156,
+            "sqlite_autoindex_documents_1": 0.097656,
+            "sqlite_autoindex_chunks_1": 0.046875,
+            "chunks_owner": 0.035156,
+            "sqlite_sequence": 0.003906,
+            "sqlite_schema": 0.003906,
+            "sqlite_autoindex_owners_1": 0.003906,
+            "sqlite_autoindex_embedding_models_1": 0.003906,
+            "owners": 0.003906,
+            "outbox_pending": 0.003906,
+            "embedding_models": 0.003906,
+            "collection_stats": 0.003906
+          },
+          "index_file_mb": 5.349672,
+          "corpus_text_mb": 5.519767,
+          "postings": 390817,
+          "terms": 22119
+        },
+        "search_ms": {
+          "store": {
+            "n": 323,
+            "p50_ms": 0.5165,
+            "p95_ms": 1.722092,
+            "max_ms": 3.038042
+          },
+          "in_memory": {
+            "n": 323,
+            "p50_ms": 0.163209,
+            "p95_ms": 0.2149,
+            "max_ms": 3.561666
+          }
+        }
+      },
+      "writes": {
+        "NORMAL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 0.718062,
+            "p95_ms": 20.272237,
+            "max_ms": 25.055
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 0.594771,
+            "p95_ms": 19.172765,
+            "max_ms": 21.046583
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.022512
+          }
+        },
+        "FULL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.469396,
+            "p95_ms": 17.969618,
+            "max_ms": 24.010708
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.13875,
+            "p95_ms": 17.224613,
+            "max_ms": 20.243709
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.016329
+          }
+        },
+        "FULL + F_FULLFSYNC": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.408645,
+            "p95_ms": 18.346302,
+            "max_ms": 22.355083
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.148,
+            "p95_ms": 17.600273,
+            "max_ms": 19.717417
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.01729
+          }
+        },
+        "FULL + F_FULLFSYNC, no auto-checkpoint": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.389312,
+            "p95_ms": 4.218352,
+            "max_ms": 9.258625
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 2.456625,
+            "p95_ms": 4.416125,
+            "max_ms": 6.727708
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.020214
+          }
+        }
+      },
+      "recovery": {
+        "index_current": {
+          "seconds": 0.006973,
+          "how": "loaded",
+          "replayed": 0
+        },
+        "index_200_behind": {
+          "seconds": 0.02523,
+          "how": "loaded",
+          "replayed": 200
+        },
+        "index_missing": {
+          "seconds": 0.023674,
+          "how": "rebuilt: no index file",
+          "replayed": 0
+        }
+      }
+    },
+    "fiqa": {
+      "parity": {
+        "documents": 57638,
+        "queries": 648,
+        "bm25": {
+          "k1": 0.9,
+          "b": 0.75
+        },
+        "fusion": "convex tmm, alpha 0.95, depth 100",
+        "same_candidates": 648,
+        "same_scores": 648,
+        "same_ranks": 648,
+        "same_top_10": 648,
+        "largest_score_difference": 0.0,
+        "nDCG@10": 0.418359,
+        "nDCG@10_phase3_report": 0.418359,
+        "matches_report": true,
+        "ingest": {
+          "seconds": 32.333663,
+          "docs_per_s": 1782.600355,
+          "index_build_s": 0.612029
+        },
+        "size": {
+          "database_mb": 291.847656,
+          "tables_mb": {
+            "embedding_cache": 112.777344,
+            "postings": 55.894531,
+            "chunks": 55.253906,
+            "postings_chunk": 41.558594,
+            "documents": 7.289062,
+            "chunk_embeddings": 4.644531,
+            "outbox": 4.613281,
+            "sqlite_autoindex_embedding_cache_1": 4.578125,
+            "terms": 1.375,
+            "sqlite_autoindex_documents_1": 1.355469,
+            "sqlite_autoindex_terms_1": 1.195312,
+            "sqlite_autoindex_chunks_1": 0.75,
+            "chunks_owner": 0.53125,
+            "sqlite_sequence": 0.003906,
+            "sqlite_schema": 0.003906,
+            "sqlite_autoindex_owners_1": 0.003906,
+            "sqlite_autoindex_embedding_models_1": 0.003906,
+            "owners": 0.003906,
+            "outbox_pending": 0.003906,
+            "embedding_models": 0.003906,
+            "collection_stats": 0.003906
+          },
+          "index_file_mb": 84.870586,
+          "corpus_text_mb": 42.225342,
+          "postings": 3701607,
+          "terms": 67234
+        },
+        "search_ms": {
+          "store": {
+            "n": 648,
+            "p50_ms": 23.664001,
+            "p95_ms": 55.307562,
+            "max_ms": 81.064459
+          },
+          "in_memory": {
+            "n": 648,
+            "p50_ms": 2.717813,
+            "p95_ms": 3.416652,
+            "max_ms": 9.540833
+          }
+        }
+      },
+      "writes": {
+        "NORMAL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 0.489084,
+            "p95_ms": 26.741583,
+            "max_ms": 152.082375
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 0.406625,
+            "p95_ms": 20.863923,
+            "max_ms": 24.726416
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.162404
+          }
+        },
+        "FULL": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.15077,
+            "p95_ms": 23.28041,
+            "max_ms": 114.389208
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 1.801063,
+            "p95_ms": 20.322182,
+            "max_ms": 26.434959
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.164611
+          }
+        },
+        "FULL + F_FULLFSYNC": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.198875,
+            "p95_ms": 24.277114,
+            "max_ms": 118.834417
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 1.83777,
+            "p95_ms": 20.153127,
+            "max_ms": 23.35875
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.155955
+          }
+        },
+        "FULL + F_FULLFSYNC, no auto-checkpoint": {
+          "put_ms": {
+            "n": 200,
+            "p50_ms": 2.303396,
+            "p95_ms": 4.80812,
+            "max_ms": 7.981208
+          },
+          "forget_ms": {
+            "n": 200,
+            "p50_ms": 1.999854,
+            "p95_ms": 3.980817,
+            "max_ms": 4.963708
+          },
+          "checkpoint": {
+            "outbox_rows": 400,
+            "seconds": 0.162223
+          }
+        }
+      },
+      "recovery": {
+        "index_current": {
+          "seconds": 0.104836,
+          "how": "loaded",
+          "replayed": 0
+        },
+        "index_200_behind": {
+          "seconds": 0.261303,
+          "how": "loaded",
+          "replayed": 200
+        },
+        "index_missing": {
+          "seconds": 0.273642,
+          "how": "rebuilt: no index file",
+          "replayed": 0
+        }
+      }
+    }
+  }
+}

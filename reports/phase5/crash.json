@@ -1,0 +1,84 @@
+{
+  "machine": {
+    "platform": "Linux-6.18.44-fc-v880-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "python": "3.13.18",
+    "numpy": "2.5.5",
+    "cpus": 2
+  },
+  "seconds": 926.8,
+  "seed": 0,
+  "synchronous": "FULL",
+  "random_kills": 1000,
+  "rounds_with_problems": 0,
+  "operations_acked": 238454,
+  "killed_mid_run": 1000,
+  "where_kills_landed": {
+    "store.put.begin": 222,
+    "store.put.written": 183,
+    "store.put.committed": 180,
+    "recover.replayed": 83,
+    "(before the first point)": 69,
+    "store.forget.written": 56,
+    "store.forget.committed": 49,
+    "worker.applied": 42,
+    "worker.marked": 32,
+    "store.forget.begin": 27,
+    "worker.saved": 26,
+    "index.save.replaced": 16,
+    "index.save.tmp_written": 15
+  },
+  "targeted": {
+    "store.put.written": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "store.put.committed": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "store.forget.written": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "store.forget.committed": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "worker.applied": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "index.save.tmp_written": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "index.save.replaced": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "worker.saved": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "recover.loaded": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "recover.replayed": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    }
+  },
+  "problems": []
+}

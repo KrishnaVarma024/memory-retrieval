@@ -1,0 +1,80 @@
+{
+  "scifact": {
+    "dataset": "scifact",
+    "queries": 300,
+    "tuned": {
+      "k1": 1.2,
+      "b": 0.75
+    },
+    "variants": {
+      "fts5": {
+        "nDCG@10": 0.682399,
+        "same_top10_as_ours": 16
+      },
+      "fts5_our_terms": {
+        "nDCG@10": 0.682502,
+        "same_top10_as_ours": 51
+      },
+      "ours_fts5_params": {
+        "nDCG@10": 0.682954,
+        "same_top10_as_ours": 300
+      },
+      "ours": {
+        "nDCG@10": 0.682954,
+        "same_top10_as_ours": 300
+      }
+    }
+  },
+  "nfcorpus": {
+    "dataset": "nfcorpus",
+    "queries": 323,
+    "tuned": {
+      "k1": 1.5,
+      "b": 0.5
+    },
+    "variants": {
+      "fts5": {
+        "nDCG@10": 0.321645,
+        "same_top10_as_ours": 69
+      },
+      "fts5_our_terms": {
+        "nDCG@10": 0.322095,
+        "same_top10_as_ours": 85
+      },
+      "ours_fts5_params": {
+        "nDCG@10": 0.321748,
+        "same_top10_as_ours": 87
+      },
+      "ours": {
+        "nDCG@10": 0.325889,
+        "same_top10_as_ours": 323
+      }
+    }
+  },
+  "fiqa": {
+    "dataset": "fiqa",
+    "queries": 648,
+    "tuned": {
+      "k1": 0.9,
+      "b": 0.75
+    },
+    "variants": {
+      "fts5": {
+        "nDCG@10": 0.248083,
+        "same_top10_as_ours": 1
+      },
+      "fts5_our_terms": {
+        "nDCG@10": 0.253134,
+        "same_top10_as_ours": 6
+      },
+      "ours_fts5_params": {
+        "nDCG@10": 0.252627,
+        "same_top10_as_ours": 13
+      },
+      "ours": {
+        "nDCG@10": 0.249947,
+        "same_top10_as_ours": 648
+      }
+    }
+  }
+}

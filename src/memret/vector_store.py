@@ -1,0 +1,259 @@
+"""The vector index, kept in step with SQLite through the outbox, and its recovery.
+
+The index is derived data: every vector in it is also in SQLite. It lives in
+memory (Phase 2 kept exact search: at 57,638 vectors one matrix product is a
+few milliseconds, and it is never wrong) and is saved to a file now and then,
+so a restart doesn't have to rebuild it from scratch.
+
+The file records the id of the last outbox row the index includes. That one
+number is what makes recovery simple:
+
+    start:  load the file  ──  replay every outbox row after its id  ──  save  ──  ready
+            (missing, corrupt, from another database: rebuild from SQLite instead)
+
+Replay must be idempotent, because a crash can happen after some rows were
+applied in memory but before the file was saved: those rows will be applied
+again. "index" adds only chunks not already present (an exact index would
+otherwise hold the same vector twice and return duplicate results); "unindex"
+removes whatever of its chunks is present. Applying a row twice therefore
+leaves the same index as applying it once.
+
+The file is written whole to a temporary name, flushed, and renamed over the
+old one, so it is always either the old version or the new one, never half of
+each. A checksum at the end catches a file damaged any other way.
+
+SQLite's outbox.done_at is set after a save, for people reading the database;
+recovery never trusts it. If the process dies between saving the file and
+setting done_at, the file is right and done_at is merely behind.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import struct
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import crashpoints
+from .cache import _fsync_dir
+from .hybrid import top_depth
+from .store import Store
+
+MAGIC = b"MRVI1\n"
+_HEADER_LEN = struct.Struct("<Q")
+
+
+class CorruptIndex(Exception):
+    """The index file can't be trusted; rebuild from SQLite."""
+
+
+def full_fsync(fd: int) -> None:
+    """fsync, and on macOS F_FULLFSYNC, which also empties the drive's write cache (plain fsync there doesn't)."""
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass  # some file systems refuse it; fall back to fsync
+    os.fsync(fd)
+
+
+class VectorIndex:
+    """Exact inner-product search over chunk vectors, rows kept in chunk-id order.
+
+    Keeping rows sorted by chunk id makes ties resolve to the lower id, the same
+    rule BM25 and Phase 3 use with document positions.
+    """
+
+    def __init__(self, dim: int, fingerprint: str, ids: np.ndarray | None = None,
+                 vectors: np.ndarray | None = None, applied: int = 0):
+        self.dim, self.fingerprint, self.applied = dim, fingerprint, applied
+        self.ids = np.asarray(ids if ids is not None else np.empty(0), dtype=np.int64)
+        self.vectors = np.ascontiguousarray(vectors if vectors is not None else np.empty((0, dim)), dtype=np.float32)
+        if self.vectors.shape != (len(self.ids), dim):
+            raise ValueError(f"{len(self.ids)} ids but vectors of shape {self.vectors.shape}")
+        if len(self.ids) > 1 and np.any(np.diff(self.ids) <= 0):
+            raise ValueError("ids must be strictly increasing")
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __contains__(self, chunk_id: int) -> bool:
+        i = np.searchsorted(self.ids, chunk_id)
+        return bool(i < len(self.ids) and self.ids[i] == chunk_id)
+
+    def add(self, ids: np.ndarray, vectors: np.ndarray) -> int:
+        """Add the chunks not already present. Returns how many were added."""
+        ids = np.asarray(ids, dtype=np.int64)
+        new = ~np.isin(ids, self.ids)
+        if not new.any():
+            return 0
+        ids, vectors = ids[new], np.asarray(vectors, dtype=np.float32)[new]
+        if len(self.ids) == 0 or ids.min() > self.ids[-1]:  # the usual case: ids only grow
+            order = np.argsort(ids, kind="stable")
+            self.ids = np.concatenate([self.ids, ids[order]])
+            self.vectors = np.ascontiguousarray(np.vstack([self.vectors, vectors[order]]))
+        else:
+            all_ids = np.concatenate([self.ids, ids])
+            order = np.argsort(all_ids, kind="stable")
+            self.ids = all_ids[order]
+            self.vectors = np.ascontiguousarray(np.vstack([self.vectors, vectors])[order])
+        return int(new.sum())
+
+    def remove(self, ids: np.ndarray) -> int:
+        """Remove whichever of these chunks are present. Returns how many were removed."""
+        keep = ~np.isin(self.ids, np.asarray(ids, dtype=np.int64))
+        removed = int((~keep).sum())
+        if removed:
+            self.ids, self.vectors = self.ids[keep], np.ascontiguousarray(self.vectors[keep])
+        return removed
+
+    def scores(self, query_vector: np.ndarray) -> np.ndarray:
+        """Similarity of the query to every stored vector, in row (chunk-id) order."""
+        return np.asarray(np.atleast_2d(query_vector), dtype=np.float32) @ self.vectors.T
+
+    def save(self, path: Path) -> None:
+        """Atomically replace the file at path with this index."""
+        path = Path(path)
+        header = json.dumps({"fingerprint": self.fingerprint, "dim": self.dim, "applied": self.applied,
+                             "count": len(self.ids)}).encode("utf-8")
+        body = MAGIC + _HEADER_LEN.pack(len(header)) + header + self.ids.tobytes() + self.vectors.tobytes()
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+                f.write(hashlib.sha256(body).digest())
+                f.flush()
+                full_fsync(f.fileno())
+            crashpoints.hit("index.save.tmp_written")
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        crashpoints.hit("index.save.replaced")
+        _fsync_dir(path.parent)
+
+    @classmethod
+    def load(cls, path: Path) -> VectorIndex:
+        data = Path(path).read_bytes()
+        if len(data) < len(MAGIC) + _HEADER_LEN.size + 32 or not data.startswith(MAGIC):
+            raise CorruptIndex(f"{path}: not an index file")
+        body, digest = data[:-32], data[-32:]
+        if hashlib.sha256(body).digest() != digest:
+            raise CorruptIndex(f"{path}: checksum mismatch")
+        (n,) = _HEADER_LEN.unpack_from(body, len(MAGIC))
+        start = len(MAGIC) + _HEADER_LEN.size
+        meta = json.loads(body[start:start + n])
+        count, dim = meta["count"], meta["dim"]
+        rest = body[start + n:]
+        if len(rest) != count * 8 + count * dim * 4:
+            raise CorruptIndex(f"{path}: expected {count} vectors of {dim} dimensions")
+        ids = np.frombuffer(rest[:count * 8], dtype=np.int64).copy()
+        vecs = np.frombuffer(rest[count * 8:], dtype=np.float32).reshape(count, dim).copy()
+        return cls(dim, meta["fingerprint"], ids, vecs, meta["applied"])
+
+
+@dataclass(frozen=True)
+class Recovery:
+    how: str  # "loaded" or "rebuilt", and why if rebuilt
+    replayed: int  # outbox rows applied after loading
+
+
+def recover(store: Store, path: Path) -> tuple[VectorIndex, Recovery]:
+    """Load the saved index and bring it up to date with SQLite; rebuild it if the file can't be trusted."""
+    crashpoints.hit("recover.begin")
+    for stale in Path(path).parent.glob(Path(path).name + ".*.tmp"):
+        stale.unlink(missing_ok=True)  # a save that was killed before its rename; one writer, so nobody else's
+    how = "loaded"
+    try:
+        index = VectorIndex.load(path)
+        if index.fingerprint != store.model.fingerprint or index.dim != store.model.dim:
+            raise CorruptIndex("built with a different embedding model")
+        if index.applied > store.last_outbox_id():
+            # It includes work this database never issued: it belongs to another copy, e.g. before a restore.
+            raise CorruptIndex(f"applied {index.applied} but the database's outbox ends at {store.last_outbox_id()}")
+    except FileNotFoundError:
+        index, how = rebuild(store), "rebuilt: no index file"
+    except (CorruptIndex, ValueError, KeyError, json.JSONDecodeError) as err:
+        index, how = rebuild(store), f"rebuilt: {err}"
+    crashpoints.hit("recover.loaded")
+    replayed = catch_up(store, index)
+    crashpoints.hit("recover.replayed")
+    if how != "loaded" or replayed:  # the file on disk is already exactly this index otherwise
+        index.save(path)
+        store.mark_done(index.applied)
+        crashpoints.hit("recover.saved")
+    return index, Recovery(how, replayed)
+
+
+def rebuild(store: Store) -> VectorIndex:
+    """A fresh index from every vector in SQLite, as of one snapshot."""
+    ids, vectors, last = store.snapshot_vectors()
+    return VectorIndex(store.model.dim, store.model.fingerprint, ids, vectors, applied=last)
+
+
+def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
+    """Apply every outbox row after index.applied, in order. Returns how many rows were applied.
+
+    Consecutive 'index' rows are applied together: their vectors are read in one go and added
+    in one step, because adding re-sorts the whole matrix. An 'unindex' row applies whatever
+    is pending first, so order is kept. Chunk ids are never reused, so a chunk that was added
+    and removed in the same stretch simply has no vector left to add.
+    """
+    total = 0
+    while True:
+        rows = store.outbox_after(index.applied, batch)
+        if not rows:
+            return total
+        pending: list[int] = []
+        for row in rows:
+            if row.op == "index":
+                pending.extend(row.chunks)
+                continue
+            if pending:
+                index.add(*store.vectors(pending))  # chunks deleted since have no vector: nothing to add
+                pending = []
+            index.remove(np.asarray(row.chunks, dtype=np.int64))
+        if pending:
+            index.add(*store.vectors(pending))
+        index.applied = rows[-1].id
+        crashpoints.hit("worker.applied")
+        total += len(rows)
+
+
+def checkpoint(store: Store, index: VectorIndex, path: Path) -> int:
+    """What the background worker does: catch up, save the file, then record it in SQLite."""
+    applied = catch_up(store, index)
+    if applied:
+        index.save(path)
+        crashpoints.hit("worker.saved")
+        store.mark_done(index.applied)
+        crashpoints.hit("worker.marked")
+    return applied
+
+
+def dense_candidates(store: Store, index: VectorIndex, query_vector: np.ndarray, depth: int,
+                     owner_id: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The `depth` best live chunks by cosine, and every indexed chunk's score.
+
+    A vector whose chunk was deleted but not yet unindexed is skipped here, so
+    it can't take a place in the top `depth` from a live chunk.
+    Returns (chunk ids best first, their scores, the score of every row of the index).
+    """
+    scores = index.scores(query_vector)[0] if len(index) else np.empty(0, dtype=np.float32)
+    want, picked = depth, np.empty(0, dtype=np.int64)
+    while len(index):
+        rows = top_depth(scores, min(want, len(index)))
+        live = store.live(index.ids[rows].tolist(), owner_id)
+        picked = np.array([r for r in rows if int(index.ids[r]) in live], dtype=np.int64)
+        if len(picked) >= depth or len(rows) == len(index):
+            break
+        want = 2 * want + (depth - len(picked))  # some were dead or another owner's: look further
+    picked = picked[:depth]
+    return index.ids[picked], scores[picked], scores
