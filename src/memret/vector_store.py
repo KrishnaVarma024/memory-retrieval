@@ -5,11 +5,18 @@ memory (Phase 2 kept exact search: at 57,638 vectors one matrix product is a
 few milliseconds, and it is never wrong) and is saved to a file now and then,
 so a restart doesn't have to rebuild it from scratch.
 
-The file records the id of the last outbox row the index includes. That one
-number is what makes recovery simple:
+The file records the id of the last outbox row the index includes, and that
+row's random nonce. Those two values are what make recovery simple:
 
-    start:  load the file  ──  replay every outbox row after its id  ──  save  ──  ready
-            (missing, corrupt, from another database: rebuild from SQLite instead)
+    start:  load the file  ──  check it  ──  replay every outbox row after its id  ──  save  ──  prune  ──  ready
+            (missing, corrupt, another model, ahead of the database, another
+             history, or needing rows already pruned: rebuild from SQLite instead)
+
+The id says how far along the database's history the file is; the nonce says
+*which* history. A database restored from a backup and then written to reuses
+outbox ids (and chunk ids) for different work, so an index file from before the
+restore can carry an id the database has, with a different row behind it. Only
+the nonce tells them apart, and then the file is rebuilt, not replayed onto.
 
 Replay must be idempotent, because a crash can happen after some rows were
 applied in memory but before the file was saved: those rows will be applied
@@ -22,9 +29,12 @@ The file is written whole to a temporary name, flushed, and renamed over the
 old one, so it is always either the old version or the new one, never half of
 each. A checksum at the end catches a file damaged any other way.
 
-SQLite's outbox.done_at is set after a save, for people reading the database;
-recovery never trusts it. If the process dies between saving the file and
-setting done_at, the file is right and done_at is merely behind.
+After a save, outbox rows the file includes are deleted (Store.prune_outbox),
+up to the id the *file* records, never further: memory is lost in a crash, the
+file isn't. If the process dies between saving and pruning, the rows are merely
+pruned at the next checkpoint. Between consecutive rows replay also checks that
+no id is missing; ids are contiguous by construction (AUTOINCREMENT, and a
+rolled-back insert gives its id back), so a gap means lost work: rebuild.
 """
 
 from __future__ import annotations
@@ -53,6 +63,10 @@ class CorruptIndex(Exception):
     """The index file can't be trusted; rebuild from SQLite."""
 
 
+class OutboxGap(Exception):
+    """Outbox rows the index needs are missing: replay would silently skip work."""
+
+
 def full_fsync(fd: int) -> None:
     """fsync, and on macOS F_FULLFSYNC, which also empties the drive's write cache (plain fsync there doesn't)."""
     if hasattr(fcntl, "F_FULLFSYNC"):
@@ -72,8 +86,10 @@ class VectorIndex:
     """
 
     def __init__(self, dim: int, fingerprint: str, ids: np.ndarray | None = None,
-                 vectors: np.ndarray | None = None, applied: int = 0):
-        self.dim, self.fingerprint, self.applied = dim, fingerprint, applied
+                 vectors: np.ndarray | None = None, applied: int = 0, nonce: str | None = ""):
+        """applied: the last outbox row included; nonce: that row's nonce (None: a file from before nonces)."""
+        self.dim, self.fingerprint, self.applied, self.nonce = dim, fingerprint, applied, nonce
+        self.saved: int | None = None  # `applied` as of the last save or load: what the file on disk includes
         self.ids = np.asarray(ids if ids is not None else np.empty(0), dtype=np.int64)
         self.vectors = np.ascontiguousarray(vectors if vectors is not None else np.empty((0, dim)), dtype=np.float32)
         if self.vectors.shape != (len(self.ids), dim):
@@ -122,7 +138,7 @@ class VectorIndex:
         """Atomically replace the file at path with this index."""
         path = Path(path)
         header = json.dumps({"fingerprint": self.fingerprint, "dim": self.dim, "applied": self.applied,
-                             "count": len(self.ids)}).encode("utf-8")
+                             "nonce": self.nonce, "count": len(self.ids)}).encode("utf-8")
         body = MAGIC + _HEADER_LEN.pack(len(header)) + header + self.ids.tobytes() + self.vectors.tobytes()
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
         try:
@@ -138,6 +154,7 @@ class VectorIndex:
                 os.unlink(tmp)
         crashpoints.hit("index.save.replaced")
         _fsync_dir(path.parent)
+        self.saved = self.applied
 
     @classmethod
     def load(cls, path: Path) -> VectorIndex:
@@ -156,7 +173,10 @@ class VectorIndex:
             raise CorruptIndex(f"{path}: expected {count} vectors of {dim} dimensions")
         ids = np.frombuffer(rest[:count * 8], dtype=np.int64).copy()
         vecs = np.frombuffer(rest[count * 8:], dtype=np.float32).reshape(count, dim).copy()
-        return cls(dim, meta["fingerprint"], ids, vecs, meta["applied"])
+        index = cls(dim, meta["fingerprint"], ids, vecs, meta["applied"], meta.get("nonce"))
+        index.saved = index.applied
+        return index
+
 
 
 @dataclass(frozen=True)
@@ -175,27 +195,46 @@ def recover(store: Store, path: Path) -> tuple[VectorIndex, Recovery]:
         index = VectorIndex.load(path)
         if index.fingerprint != store.model.fingerprint or index.dim != store.model.dim:
             raise CorruptIndex("built with a different embedding model")
-        if index.applied > store.last_outbox_id():
-            # It includes work this database never issued: it belongs to another copy, e.g. before a restore.
-            raise CorruptIndex(f"applied {index.applied} but the database's outbox ends at {store.last_outbox_id()}")
+        _check_history(store, index)
     except FileNotFoundError:
         index, how = rebuild(store), "rebuilt: no index file"
     except (CorruptIndex, ValueError, KeyError, json.JSONDecodeError) as err:
         index, how = rebuild(store), f"rebuilt: {err}"
     crashpoints.hit("recover.loaded")
-    replayed = catch_up(store, index)
+    try:
+        replayed = catch_up(store, index)
+    except OutboxGap as err:
+        index, how, replayed = rebuild(store), f"rebuilt: {err}", 0
     crashpoints.hit("recover.replayed")
-    if how != "loaded" or replayed:  # the file on disk is already exactly this index otherwise
+    if index.saved != index.applied:  # otherwise the file on disk is already exactly this index
         index.save(path)
-        store.mark_done(index.applied)
         crashpoints.hit("recover.saved")
+    store.prune_outbox(index.saved)
     return index, Recovery(how, replayed)
+
+
+def _check_history(store: Store, index: VectorIndex) -> None:
+    """Raise CorruptIndex unless the index is a prefix of this database's own outbox history."""
+    last = store.last_outbox_id()
+    if index.applied > last:
+        # It includes work this database never issued: it belongs to another copy, e.g. before a restore.
+        raise CorruptIndex(f"applied {index.applied} but the database's outbox ends at {last}")
+    if index.nonce is None:
+        raise CorruptIndex("written before outbox rows had nonces, so its history can't be checked")
+    if index.applied == 0 and len(index):
+        raise CorruptIndex("it holds vectors but includes no outbox row")
+    expected = store.history_nonce(index.applied)
+    if expected is None:
+        raise CorruptIndex(f"it needs the outbox rows after {index.applied}, "
+                           f"but rows through {store.pruned_through()} were pruned")
+    if expected != index.nonce:
+        raise CorruptIndex(f"a different history: outbox row {index.applied} isn't the one it includes")
 
 
 def rebuild(store: Store) -> VectorIndex:
     """A fresh index from every vector in SQLite, as of one snapshot."""
-    ids, vectors, last = store.snapshot_vectors()
-    return VectorIndex(store.model.dim, store.model.fingerprint, ids, vectors, applied=last)
+    ids, vectors, last, nonce = store.snapshot_vectors()
+    return VectorIndex(store.model.dim, store.model.fingerprint, ids, vectors, applied=last, nonce=nonce)
 
 
 def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
@@ -205,12 +244,17 @@ def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
     in one step, because adding re-sorts the whole matrix. An 'unindex' row applies whatever
     is pending first, so order is kept. Chunk ids are never reused, so a chunk that was added
     and removed in the same stretch simply has no vector left to add.
+
+    Raises OutboxGap if a row the index needs is missing, before applying anything of that batch.
     """
     total = 0
     while True:
         rows = store.outbox_after(index.applied, batch)
         if not rows:
             return total
+        for expected, row in enumerate(rows, start=index.applied + 1):
+            if row.id != expected:
+                raise OutboxGap(f"outbox row {expected} is missing (the next one is {row.id})")
         pending: list[int] = []
         for row in rows:
             if row.op == "index":
@@ -222,19 +266,24 @@ def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
             index.remove(np.asarray(row.chunks, dtype=np.int64))
         if pending:
             index.add(*store.vectors(pending))
-        index.applied = rows[-1].id
+        index.applied, index.nonce = rows[-1].id, rows[-1].nonce
         crashpoints.hit("worker.applied")
         total += len(rows)
 
 
 def checkpoint(store: Store, index: VectorIndex, path: Path) -> int:
-    """What the background worker does: catch up, save the file, then record it in SQLite."""
+    """What the background worker does: catch up, save the file, then prune what the file includes.
+
+    Saves whenever the file is behind memory, not only when this call applied
+    rows: a save that failed last time (a full disk) is retried here. Returns
+    how many outbox rows were applied.
+    """
     applied = catch_up(store, index)
-    if applied:
+    if index.saved != index.applied:
         index.save(path)
         crashpoints.hit("worker.saved")
-        store.mark_done(index.applied)
-        crashpoints.hit("worker.marked")
+    if index.saved is not None:
+        store.prune_outbox(index.saved)
     return applied
 
 

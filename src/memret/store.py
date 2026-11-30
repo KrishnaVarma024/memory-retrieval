@@ -17,6 +17,7 @@ never return a deleted one.
 
     put_document:  BEGIN IMMEDIATE ─ document ─ chunks ─ postings ─ embeddings ─ outbox(index) ─ COMMIT
     forget:        BEGIN IMMEDIATE ─ postings out ─ embeddings out ─ chunks out ─ document out ─ outbox(unindex) ─ COMMIT
+    prune_outbox:  BEGIN IMMEDIATE ─ outbox rows the saved index includes out ─ record how far ─ COMMIT
 
 Decisions worth knowing (docs/design/05-storage.md has the alternatives):
 
@@ -26,8 +27,17 @@ Decisions worth knowing (docs/design/05-storage.md has the alternatives):
   (reports/phase5/fts5.md). Postings scored with Phase 1's formula reproduce
   Phase 3 exactly.
 - Chunk and outbox ids use AUTOINCREMENT, so an id is never reused. Without it,
-  SQLite can hand a deleted chunk's id to a new chunk, and a vector index that
-  hasn't yet removed the old vector would think the new chunk is already indexed.
+  SQLite can hand a deleted chunk's id to a new chunk; until the vector index
+  catches up, it still holds the old vector under that id, and search would
+  score the new text with it. (Replay applies the delete before the add, so it
+  heals; the harm is the gap.) Outbox ids must never repeat either: the index's
+  record of "every row up to this id" would otherwise skip a new row.
+- Every outbox row carries a random nonce. The vector index file records the
+  id *and* nonce of the last row it includes, so recovery can tell an index
+  that is merely behind from one written by a different history of this
+  database (a restore from backup rewinds the ids, so ids alone can't).
+- Outbox rows the saved index includes are deleted (prune_outbox), and how far
+  that went is recorded, so recovery knows when an index needs rows that are gone.
 - Embeddings are content-addressed with reference counts: identical text shares
   one vector, and a vector is deleted when its last chunk is.
 - Embedding happens before BEGIN, never inside: a transaction holds the one
@@ -44,6 +54,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import time
 import unicodedata
@@ -60,7 +71,7 @@ from . import crashpoints
 from .embed import ModelSpec
 from .text import DEFAULT, Analyzer
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SOURCES = ("file", "chat", "memory", "corpus")
 
 SCHEMA = """
@@ -146,10 +157,41 @@ CREATE TABLE outbox (
   op         TEXT NOT NULL CHECK (op IN ('index', 'unindex')),
   payload    TEXT NOT NULL,               -- JSON: {"chunks": [ids]}
   created_at TEXT NOT NULL,
-  done_at    TEXT
+  nonce      TEXT NOT NULL CHECK (length(nonce) = 16)  -- random: two histories differ here at the same id
 );
-CREATE INDEX outbox_pending ON outbox(id) WHERE done_at IS NULL;
+-- Rows up to `through` are in the saved vector index and were deleted; `nonce` was row `through`'s.
+CREATE TABLE outbox_pruned (
+  id      INTEGER PRIMARY KEY CHECK (id = 1),
+  through INTEGER NOT NULL,
+  nonce   TEXT NOT NULL
+);
+INSERT INTO outbox_pruned VALUES (1, 0, '');
 """
+
+# Version 1 (Phase 5 as first merged) to 2: outbox rows get nonces, done_at goes, pruning is recorded.
+# SQLite can't add a NOT NULL CHECKed column to rows that exist, so the outbox table is rebuilt, and
+# its AUTOINCREMENT counter carried over by hand (dropping a table drops its sqlite_sequence row).
+MIGRATE_1_TO_2 = """
+CREATE TABLE outbox_v2 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  op         TEXT NOT NULL CHECK (op IN ('index', 'unindex')),
+  payload    TEXT NOT NULL,               -- JSON: {"chunks": [ids]}
+  created_at TEXT NOT NULL,
+  nonce      TEXT NOT NULL CHECK (length(nonce) = 16)  -- random: two histories differ here at the same id
+);
+INSERT INTO outbox_v2(id, op, payload, created_at, nonce)
+  SELECT id, op, payload, created_at, lower(hex(randomblob(8))) FROM outbox ORDER BY id;
+DROP INDEX outbox_pending;
+DROP TABLE outbox;
+ALTER TABLE outbox_v2 RENAME TO outbox;
+CREATE TABLE outbox_pruned (
+  id      INTEGER PRIMARY KEY CHECK (id = 1),
+  through INTEGER NOT NULL,
+  nonce   TEXT NOT NULL
+);
+INSERT INTO outbox_pruned VALUES (1, 0, '');
+"""
+
 
 
 def content_hash(text: str) -> str:
@@ -197,6 +239,7 @@ class OutboxRow:
     id: int
     op: str
     chunks: tuple[int, ...]
+    nonce: str
 
 
 @dataclass(frozen=True)
@@ -247,13 +290,23 @@ class Store:
         version = self.con.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             return
-        if version != 0:
+        if version not in (0, 1):
             raise RuntimeError(f"{self.path} has schema version {version}; this code knows {SCHEMA_VERSION}")
         with self._write():
-            for statement in SCHEMA.split(";\n"):
-                if statement.strip():
-                    self.con.execute(statement)
+            if version == 0:
+                self._run(SCHEMA)
+            else:
+                seq = self.con.execute("SELECT seq FROM sqlite_sequence WHERE name = 'outbox'").fetchone()
+                self._run(MIGRATE_1_TO_2)
+                self.con.execute("DELETE FROM sqlite_sequence WHERE name IN ('outbox', 'outbox_v2')")
+                if seq is not None:
+                    self.con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('outbox', ?)", seq)
             self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _run(self, script: str) -> None:
+        for statement in script.split(";\n"):
+            if statement.strip():
+                self.con.execute(statement)
 
     def _register_model(self, model: ModelSpec) -> int:
         row = self.con.execute("SELECT id, dim FROM embedding_models WHERE name = ? AND revision = ?",
@@ -390,8 +443,8 @@ class Store:
 
     def _outbox(self, op: str, chunk_ids: Sequence[int]) -> None:
         if chunk_ids:
-            self.con.execute("INSERT INTO outbox(op, payload, created_at) VALUES (?, ?, ?)",
-                             (op, json.dumps({"chunks": list(chunk_ids)}), _now()))
+            self.con.execute("INSERT INTO outbox(op, payload, created_at, nonce) VALUES (?, ?, ?, ?)",
+                             (op, json.dumps({"chunks": list(chunk_ids)}), _now(), secrets.token_hex(8)))
 
     def _add_chunks(self, doc_id: int, doc: NewDocument) -> list[int]:
         ids, nonempty, total = [], 0, 0
@@ -568,17 +621,20 @@ class Store:
         mat = np.vstack([found[i] for i in order]) if order else np.empty((0, self.model.dim), dtype=np.float32)
         return np.array(order, dtype=np.int64), mat
 
-    def snapshot_vectors(self) -> tuple[np.ndarray, np.ndarray, int]:
-        """Every chunk's vector, and the last outbox id, from one consistent snapshot: what a rebuild starts from."""
+    def snapshot_vectors(self) -> tuple[np.ndarray, np.ndarray, int, str]:
+        """Every chunk's vector, the last outbox id and its nonce, from one consistent snapshot: what a rebuild starts from."""
         with self.read():
             rows = self.con.execute(
                 "SELECT ce.chunk_id, ec.vector FROM chunk_embeddings ce JOIN embedding_cache ec ON ec.key = ce.cache_key "
                 "WHERE ce.model_id = ? ORDER BY ce.chunk_id", (self.model_id,)).fetchall()
             last = self.last_outbox_id()
+            nonce = self.history_nonce(last)
+        if nonce is None:
+            raise RuntimeError(f"outbox row {last} is neither in the outbox nor the last row pruned")
         ids = np.array([r[0] for r in rows], dtype=np.int64)
         mat = (np.vstack([np.frombuffer(r[1], dtype=np.float32) for r in rows]) if rows
                else np.empty((0, self.model.dim), dtype=np.float32))
-        return ids, mat, last
+        return ids, mat, last, nonce
 
     def last_outbox_id(self) -> int:
         """The highest outbox id ever issued (AUTOINCREMENT remembers it even if rows are deleted)."""
@@ -586,11 +642,41 @@ class Store:
         return row[0] if row else 0
 
     def outbox_after(self, after_id: int, limit: int = 10_000) -> list[OutboxRow]:
-        rows = self.con.execute("SELECT id, op, payload FROM outbox WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit))
-        return [OutboxRow(i, op, tuple(json.loads(p)["chunks"])) for i, op, p in rows]
+        rows = self.con.execute("SELECT id, op, payload, nonce FROM outbox WHERE id > ? ORDER BY id LIMIT ?",
+                                (after_id, limit))
+        return [OutboxRow(i, op, tuple(json.loads(p)["chunks"]), n) for i, op, p, n in rows]
 
-    def mark_done(self, up_to: int) -> None:
-        """Record that the vector index durably includes every outbox row up to this id. Informational:
-        recovery trusts the index file's own record, never done_at."""
-        with self._write():
-            self.con.execute("UPDATE outbox SET done_at = ? WHERE id <= ? AND done_at IS NULL", (_now(), up_to))
+    def pruned_through(self) -> int:
+        """Outbox rows up to this id have been deleted (the saved vector index includes them)."""
+        return self.con.execute("SELECT through FROM outbox_pruned").fetchone()[0]
+
+    def history_nonce(self, outbox_id: int) -> str | None:
+        """The nonce of outbox row `outbox_id`, which pins down the history up to it.
+
+        "" for 0 (no rows yet). None when the row is gone: pruned, or never
+        issued by this database. Rows above pruned_through are all still there.
+        """
+        through, nonce = self.con.execute("SELECT through, nonce FROM outbox_pruned").fetchone()
+        if outbox_id == through:
+            return nonce
+        if outbox_id < through:
+            return None
+        row = self.con.execute("SELECT nonce FROM outbox WHERE id = ?", (outbox_id,)).fetchone()
+        return row[0] if row else None
+
+    def prune_outbox(self, up_to: int) -> int:
+        """Delete outbox rows up to `up_to`, which the *saved* vector index file includes. Returns rows deleted.
+
+        Pass the id the file on disk records, never the in-memory index's: a
+        crash loses memory, and rows pruned past the file would be gone for good
+        (recovery then rebuilds rather than replays, see vector_store.recover).
+        """
+        if up_to <= self.pruned_through():
+            return 0
+        with self._write("store.prune"):
+            nonce = self.history_nonce(up_to)
+            if nonce is None:
+                raise RuntimeError(f"outbox row {up_to} doesn't exist; can't prune through it")
+            deleted = self.con.execute("DELETE FROM outbox WHERE id <= ?", (up_to,)).rowcount
+            self.con.execute("UPDATE outbox_pruned SET through = ?, nonce = ?", (up_to, nonce))
+        return deleted

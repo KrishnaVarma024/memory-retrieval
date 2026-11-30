@@ -87,7 +87,7 @@ def test_the_checks_catch_a_resurrected_vector(healthy, tmp_path):
     f = copy_of(healthy, tmp_path)
     index = VectorIndex.load(f / "store.index")
     ghost = VectorIndex(index.dim, index.fingerprint, np.r_[index.ids, index.ids.max() + 1000],
-                        np.vstack([index.vectors, index.vectors[:1]]), applied=index.applied)
+                        np.vstack([index.vectors, index.vectors[:1]]), applied=index.applied, nonce=index.nonce)
     ghost.save(f / "store.index")
     assert any("resurrected" in p for p in check(f, 7, 80, "FULL"))
 
