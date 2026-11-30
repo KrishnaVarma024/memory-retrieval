@@ -97,11 +97,30 @@ class Engine:
     def put(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> PutResult:
         return self.store.put_document(self.prepare(owner_id, source, external_id, text, chunker))
 
-    def forget(self, owner_id: int, source: str, external_id: str, *, checkpoint_wal: bool = False) -> ForgetResult:
-        return self.store.forget(owner_id, source, external_id, checkpoint=checkpoint_wal)
+    def forget(self, owner_id: int, source: str, external_id: str, *, erase: bool = False) -> ForgetResult:
+        """Delete a document and everything derived from it.
+
+        Search never returns it once this returns. But copies stay on disk for a
+        while: the vector in the index file until the next checkpoint, old pages
+        in SQLite's write-ahead log until the next WAL checkpoint, and the outbox
+        row naming its chunks until pruned. erase=True removes all of those
+        before returning: the index catches up and is saved (the vector leaves
+        the file), the outbox is pruned, and the WAL is folded in and truncated
+        (CheckpointBlocked if another connection is reading it). It runs even if
+        the document is already gone, so retrying an erase that was interrupted
+        finishes it. Not the default: it rewrites the whole index file, which
+        bulk deletes shouldn't pay per document. Copies outside this store
+        (backups, blocks the file system freed) are beyond it.
+        """
+        result = self.store.forget(owner_id, source, external_id)
+        if erase:
+            self.checkpoint()
+            crashpoints.hit("engine.erase.saved")
+            self.store.checkpoint_wal()
+        return result
 
     def checkpoint(self) -> int:
-        """Bring the vector index up to date and save it. Returns how many outbox rows were applied."""
+        """Bring the vector index up to date, save it, prune the outbox. Returns how many outbox rows were applied."""
         return checkpoint(self.store, self.index, self.index_path)
 
     # ----- search ---------------------------------------------------------------------------------
