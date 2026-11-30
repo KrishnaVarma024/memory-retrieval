@@ -193,6 +193,9 @@ INSERT INTO outbox_pruned VALUES (1, 0, '');
 """
 
 
+class CheckpointBlocked(Exception):
+    """The write-ahead log couldn't be folded in and truncated: another connection is reading it."""
+
 
 def content_hash(text: str) -> str:
     """Identity of a text: the same characters, in any Unicode normal form, hash the same."""
@@ -426,7 +429,10 @@ class Store:
         """Delete a document and everything derived from it, in one transaction.
 
         checkpoint=True then copies the write-ahead log into the database and
-        truncates it, so the deleted text no longer survives in the log either.
+        truncates it, so the deleted text no longer survives in the log either
+        (checkpoint_wal; raises CheckpointBlocked if it can't). This covers
+        SQLite's files only: the vector index file is the engine's
+        (Engine.forget(erase=True)).
         """
         crashpoints.hit("store.forget.begin")
         with self._write("store.forget"):
@@ -438,8 +444,21 @@ class Store:
             self.con.execute("DELETE FROM documents WHERE id = ?", (row[0],))
             self._outbox("unindex", removed)
         if checkpoint:
-            self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.checkpoint_wal()
         return ForgetResult(row[0], tuple(removed))
+
+    def checkpoint_wal(self) -> None:
+        """Copy the write-ahead log into the database and truncate it to zero bytes.
+
+        The log keeps old copies of pages, deleted text included, until this
+        happens. Another connection reading an older snapshot blocks it; then
+        SQLite gives up after the busy timeout and says so in the first column,
+        and this raises instead of letting the caller believe the log is empty.
+        """
+        busy, _, _ = self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise CheckpointBlocked(f"{self.path}: another connection is reading the write-ahead log, so it "
+                                    "wasn't truncated and may still hold deleted text; retry when it's done")
 
     def _outbox(self, op: str, chunk_ids: Sequence[int]) -> None:
         if chunk_ids:

@@ -269,3 +269,21 @@ def test_pruning_keeps_the_history_of_the_last_pruned_row(store):
     assert store.pruned_through() == 2 and store.history_nonce(2) == second  # still known after the row is gone
     assert store.history_nonce(1) is None  # before the pruned point: gone for good
 
+
+def test_a_checkpoint_blocked_by_a_reader_raises_instead_of_pretending(tmp_path):
+    from memret.store import CheckpointBlocked
+    s = Store(tmp_path / "m.sqlite", MODEL)
+    o = s.owner("a")
+    s.put_document(doc(o, "secret", "zqxjv-marker-8841 " * 20))
+    s.con.execute("PRAGMA busy_timeout = 50")
+    reader = sqlite3.connect(tmp_path / "m.sqlite", isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM documents").fetchone()  # holds a snapshot that still needs the log
+    with pytest.raises(CheckpointBlocked):
+        s.forget(o, "file", "secret", checkpoint=True)
+    assert s.con.execute("SELECT count(*) FROM documents").fetchone() == (0,)  # the delete itself committed
+    reader.execute("COMMIT")
+    reader.close()
+    s.checkpoint_wal()  # the retry the error asks for
+    assert (tmp_path / "m.sqlite-wal").stat().st_size == 0
+    s.close()
