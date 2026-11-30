@@ -7,7 +7,9 @@ Each round:
 
 1. A child process opens the store (running recovery), then works through a
    fixed, seeded sequence of operations: put a new version of a document, put
-   the same version again, forget a document, or checkpoint the vector index.
+   the same version again, forget a document (every other forget with
+   erase=True, which also saves the index, prunes the outbox and truncates the
+   WAL), or checkpoint the vector index (which also prunes the outbox).
    After each operation returns, it appends the operation's number to an ack
    log and fsyncs it. An acked operation is one the system told its caller had
    succeeded.
@@ -25,6 +27,9 @@ Each round:
      statistics equal a recount from the chunk text; embedding reference counts
      equal the number of chunks using each vector; the vector index holds
      exactly the chunks SQLite holds, each with its vector.
+   - The index file on disk is exactly the recovered index (ids, vectors, and
+     the outbox row it includes), and the outbox holds every row after the
+     pruned ones and nothing at or before them.
 
 4. The next round resumes from the first unacked operation, so the operation
    that was in flight is retried: a retry after a crash must be harmless.
@@ -74,7 +79,7 @@ WORDS = ("alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega riv
 # Points a targeted kill aims at: the windows where a crash is most likely to break something.
 POINTS = ("store.put.written", "store.put.committed", "store.forget.written", "store.forget.committed",
           "worker.applied", "index.save.tmp_written", "index.save.replaced", "worker.saved",
-          "recover.loaded", "recover.replayed")
+          "store.prune.written", "store.prune.committed", "recover.loaded", "recover.replayed")
 
 
 def fake_embed(texts: list[str]) -> np.ndarray:
@@ -181,7 +186,7 @@ def child(folder: Path, seed: int, start: int, stop: int, synchronous: str) -> N
                 v = model.version_for(op)
                 engine.put(owner, "file", f"doc-{op.doc}", make_text(seed, op.doc, v), chunker)
             elif op.kind == "forget":
-                engine.forget(owner, "file", f"doc-{op.doc}")
+                engine.forget(owner, "file", f"doc-{op.doc}", erase=op.i % 2 == 0)  # by number: the sequence stays seeded
             else:
                 engine.checkpoint()
             model.apply(op)
@@ -298,16 +303,34 @@ def check(folder: Path, seed: int, acked: int, synchronous: str, before: Model |
             if not np.array_equal(engine.index.vectors, expect):
                 problems.append("vector index holds a wrong vector")
 
+        # The index file on disk, and the outbox around it.
+        from .vector_store import CorruptIndex, VectorIndex
+        try:
+            on_disk = VectorIndex.load(folder / "store.index")
+            if not (np.array_equal(on_disk.ids, engine.index.ids) and np.array_equal(on_disk.vectors, engine.index.vectors)
+                    and (on_disk.applied, on_disk.nonce) == (engine.index.applied, engine.index.nonce)):
+                problems.append("the index file on disk differs from the recovered index")
+        except (FileNotFoundError, CorruptIndex) as err:
+            problems.append(f"the index file on disk can't be loaded after recovery: {err}")
+        through, last = engine.store.pruned_through(), engine.store.last_outbox_id()
+        if [i for (i,) in con.execute("SELECT id FROM outbox ORDER BY id")] != list(range(through + 1, last + 1)):
+            problems.append(f"the outbox isn't exactly rows {through + 1} to {last}")
+        if engine.index.applied < through:
+            problems.append(f"the index includes rows up to {engine.index.applied}, but rows up to {through} were pruned")
+
         # Search: no dead marker comes back, and every live document is found by its own marker.
+        # Eight of each, drawn per round: reproducible, and over many rounds a different eight each time.
         from .hybrid import FusionConfig
         config = FusionConfig("convex", depth=50, weight=0.5, norm="tmm")
-        for d, v in list(model.dead)[:8]:
+        pick = random.Random(f"check-{seed}-{acked}")
+        dead, live = sorted(model.dead), sorted(model.live.items())
+        for d, v in pick.sample(dead, min(8, len(dead))):
             if engine.store.bm25_scores(DEFAULT(marker(d, v)), engine.k1, engine.b):
                 problems.append(f"keyword index still matches dead text {marker(d, v)}")
             hits = engine.search(marker(d, v), fake_embed([marker(d, v)])[0], config, k=10)
             if any(re.search(rf"\b{marker(d, v)}\b", h.chunk.text) for h in hits):  # whole word: mk1x1 isn't mk1x12
                 problems.append(f"search returned dead text {marker(d, v)}")
-        for d, v in list(model.live.items())[:8]:
+        for d, v in pick.sample(live, min(8, len(live))):
             hits = engine.search(marker(d, v), fake_embed([marker(d, v)])[0], config, k=3)
             if not hits or hits[0].chunk.external_id != f"doc-{d}":
                 problems.append(f"search for live doc-{d}'s marker didn't find it first")
