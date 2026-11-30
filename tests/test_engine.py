@@ -4,7 +4,7 @@ import pytest
 from memret.bm25 import BM25, InvertedIndex
 from memret.dense import ExactIndex
 from memret.embed import ModelSpec
-from memret.engine import Engine, ingest_corpus, whole, word_chunker
+from memret.engine import Engine, StoreInUse, ingest_corpus, whole, word_chunker
 from memret.hybrid import SHIPPED, FusionConfig, HybridSearcher
 from memret.text import DEFAULT
 
@@ -169,3 +169,22 @@ def test_retrying_an_interrupted_erase_finishes_it(tmp_path):
     assert len(VectorIndex.load(tmp_path / "m.index")) == 0  # ...but the erase still ran
     e.close()
 
+
+def test_a_second_engine_on_the_same_store_is_refused(tmp_path):
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    with pytest.raises(StoreInUse):
+        Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    e.close()
+    Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed).close()  # free once closed
+
+
+def test_a_failed_open_releases_the_store(tmp_path, monkeypatch):
+    import memret.engine as engine_module
+
+    def broken(store, path):
+        raise RuntimeError("recovery failed")
+    monkeypatch.setattr(engine_module, "recover", broken)
+    with pytest.raises(RuntimeError, match="recovery failed"):
+        Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    monkeypatch.undo()
+    Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed).close()
