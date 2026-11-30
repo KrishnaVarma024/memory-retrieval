@@ -216,3 +216,74 @@ def test_forgotten_text_leaves_the_files_only_with_secure_delete(tmp_path, secur
     on_disk = b"".join(p.read_bytes() for p in tmp_path.iterdir() if p.name.startswith("m.sqlite"))
     s.close()
     assert (b"zqxjv-marker-8841" in on_disk) is (not secure)
+
+
+def _schema(s: Store) -> dict[str, str]:
+    """Every table's and index's SQL, with the quotes ALTER TABLE ... RENAME adds around a new name removed."""
+    return {name: sql.replace('"', "") for name, sql in s.con.execute(
+        "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name != 'sqlite_sequence' ORDER BY name")}
+
+
+def test_a_version_1_database_migrates_to_the_schema_a_new_one_gets(tmp_path):
+    from pathlib import Path
+    old = sqlite3.connect(tmp_path / "old.sqlite")
+    old.executescript((Path(__file__).parent / "fixtures" / "store_schema_v1.sql").read_text())
+    old.executescript("""
+        INSERT INTO outbox(op, payload, created_at) VALUES
+          ('index', '{"chunks": [1]}', 't1'), ('index', '{"chunks": [2]}', 't2'), ('unindex', '{"chunks": [1]}', 't3');
+        UPDATE outbox SET done_at = 't4' WHERE id <= 2;
+        PRAGMA user_version = 1;
+    """)
+    old.close()
+    migrated, fresh = Store(tmp_path / "old.sqlite", MODEL), Store(tmp_path / "new.sqlite", MODEL)
+    assert _schema(migrated) == _schema(fresh)
+    assert migrated.con.execute("PRAGMA user_version").fetchone() == (2,)
+    assert migrated.con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    rows = migrated.outbox_after(0)
+    assert [(r.id, r.op, r.chunks) for r in rows] == [(1, "index", (1,)), (2, "index", (2,)), (3, "unindex", (1,))]
+    assert len({r.nonce for r in rows}) == 3 and all(len(r.nonce) == 16 for r in rows)
+    assert (migrated.last_outbox_id(), migrated.pruned_through()) == (3, 0)
+    o = migrated.owner("a")
+    migrated.put_document(doc(o, "x", "after the migration"))
+    assert migrated.outbox_after(3)[0].id == 4  # the outbox's counter survived the table rebuild
+    migrated.close()
+    fresh.close()
+
+
+def test_outbox_rows_carry_distinct_random_nonces(store):
+    o = store.owner("a")
+    store.put_document(doc(o, "x", "one"))
+    store.put_document(doc(o, "x", "two"))  # unindex + index
+    nonces = [r.nonce for r in store.outbox_after(0)]
+    assert len(nonces) == 3 == len(set(nonces)) and all(len(n) == 16 for n in nonces)
+    assert store.history_nonce(0) == "" and store.history_nonce(3) == nonces[2] and store.history_nonce(4) is None
+
+
+def test_pruning_keeps_the_history_of_the_last_pruned_row(store):
+    o = store.owner("a")
+    for i in range(3):
+        store.put_document(doc(o, f"d{i}", f"text {i}"))
+    second = store.history_nonce(2)
+    assert store.prune_outbox(2) == 2 and store.prune_outbox(2) == 0
+    assert [r.id for r in store.outbox_after(0)] == [3]
+    assert store.pruned_through() == 2 and store.history_nonce(2) == second  # still known after the row is gone
+    assert store.history_nonce(1) is None  # before the pruned point: gone for good
+
+
+def test_a_checkpoint_blocked_by_a_reader_raises_instead_of_pretending(tmp_path):
+    from memret.store import CheckpointBlocked
+    s = Store(tmp_path / "m.sqlite", MODEL)
+    o = s.owner("a")
+    s.put_document(doc(o, "secret", "zqxjv-marker-8841 " * 20))
+    s.con.execute("PRAGMA busy_timeout = 50")
+    reader = sqlite3.connect(tmp_path / "m.sqlite", isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM documents").fetchone()  # holds a snapshot that still needs the log
+    with pytest.raises(CheckpointBlocked):
+        s.forget(o, "file", "secret", checkpoint=True)
+    assert s.con.execute("SELECT count(*) FROM documents").fetchone() == (0,)  # the delete itself committed
+    reader.execute("COMMIT")
+    reader.close()
+    s.checkpoint_wal()  # the retry the error asks for
+    assert (tmp_path / "m.sqlite-wal").stat().st_size == 0
+    s.close()

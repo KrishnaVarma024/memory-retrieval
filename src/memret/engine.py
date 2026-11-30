@@ -6,8 +6,12 @@
     engine.checkpoint()                                       # vector index catches up and is saved
     hits = engine.search("where did we deploy?", query_vector, SHIPPED)
 
-Opening runs recovery (vector_store.recover) before anything else, so an engine
-that opened successfully is consistent with its database.
+Opening takes an exclusive lock on the store, then runs recovery
+(vector_store.recover) before anything else, so an engine that opened
+successfully is the only writer and is consistent with its database. One writer
+is a design rule (each engine keeps and saves its own vector index); the lock
+makes it a checked one. It is an flock on `<index path>.lock`, which the OS
+drops when the process dies, so a crash never leaves a stale lock behind.
 
 Search is Phase 3's hybrid, with SQLite as the source: BM25 over the postings
 table, exact cosine over the vector index, the union of each one's top `depth`
@@ -23,6 +27,8 @@ three datasets). Two things differ from Phase 3 because the data can now change:
 
 from __future__ import annotations
 
+import fcntl
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +62,10 @@ def word_chunker(max_words: int, overlap: int) -> Chunker:
     return chunk
 
 
+class StoreInUse(Exception):
+    """Another engine (in this process or another) has this store open."""
+
+
 @dataclass(frozen=True)
 class Hit:
     chunk: StoredChunk
@@ -64,21 +74,35 @@ class Hit:
 
 class Engine:
     def __init__(self, store: Store, index: VectorIndex, index_path: Path, embed: Embed,
-                 recovery: Recovery, *, k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT):
+                 recovery: Recovery, *, k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT,
+                 lock_fd: int | None = None):
         self.store, self.index, self.index_path, self.embed = store, index, Path(index_path), embed
         self.recovery, self.k1, self.b, self.analyzer = recovery, k1, b, analyzer
+        self._lock_fd = lock_fd
 
     @classmethod
     def open(cls, db_path: str | Path, index_path: str | Path, model: ModelSpec, embed: Embed, *,
              k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT, synchronous: str = "FULL",
              fullfsync: bool | None = None) -> Engine:
         crashpoints.hit("engine.open")
-        store = Store(db_path, model, analyzer=analyzer, synchronous=synchronous, fullfsync=fullfsync)
-        index, recovery = recover(store, Path(index_path))
-        return cls(store, index, Path(index_path), embed, recovery, k1=k1, b=b, analyzer=analyzer)
+        lock_fd = _lock(Path(f"{index_path}.lock"))
+        try:
+            store = Store(db_path, model, analyzer=analyzer, synchronous=synchronous, fullfsync=fullfsync)
+            try:
+                index, recovery = recover(store, Path(index_path))
+            except BaseException:
+                store.close()
+                raise
+        except BaseException:
+            os.close(lock_fd)  # closing the descriptor releases the lock
+            raise
+        return cls(store, index, Path(index_path), embed, recovery, k1=k1, b=b, analyzer=analyzer, lock_fd=lock_fd)
 
     def close(self) -> None:
         self.store.close()
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
 
     # ----- writes ---------------------------------------------------------------------------------
 
@@ -97,11 +121,30 @@ class Engine:
     def put(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> PutResult:
         return self.store.put_document(self.prepare(owner_id, source, external_id, text, chunker))
 
-    def forget(self, owner_id: int, source: str, external_id: str, *, checkpoint_wal: bool = False) -> ForgetResult:
-        return self.store.forget(owner_id, source, external_id, checkpoint=checkpoint_wal)
+    def forget(self, owner_id: int, source: str, external_id: str, *, erase: bool = False) -> ForgetResult:
+        """Delete a document and everything derived from it.
+
+        Search never returns it once this returns. But copies stay on disk for a
+        while: the vector in the index file until the next checkpoint, old pages
+        in SQLite's write-ahead log until the next WAL checkpoint, and the outbox
+        row naming its chunks until pruned. erase=True removes all of those
+        before returning: the index catches up and is saved (the vector leaves
+        the file), the outbox is pruned, and the WAL is folded in and truncated
+        (CheckpointBlocked if another connection is reading it). It runs even if
+        the document is already gone, so retrying an erase that was interrupted
+        finishes it. Not the default: it rewrites the whole index file, which
+        bulk deletes shouldn't pay per document. Copies outside this store
+        (backups, blocks the file system freed) are beyond it.
+        """
+        result = self.store.forget(owner_id, source, external_id)
+        if erase:
+            self.checkpoint()
+            crashpoints.hit("engine.erase.saved")
+            self.store.checkpoint_wal()
+        return result
 
     def checkpoint(self) -> int:
-        """Bring the vector index up to date and save it. Returns how many outbox rows were applied."""
+        """Bring the vector index up to date, save it, prune the outbox. Returns how many outbox rows were applied."""
         return checkpoint(self.store, self.index, self.index_path)
 
     # ----- search ---------------------------------------------------------------------------------
@@ -142,6 +185,17 @@ class Engine:
         ids, fused = fuse_scored(self.candidates(query_text, query_vector, config.depth, owner_id), config, k)
         stored = self.store.chunks(ids.tolist())
         return [Hit(stored[int(c)], float(s)) for c, s in zip(ids, fused) if int(c) in stored]
+
+
+def _lock(path: Path) -> int:
+    """An exclusive, non-blocking lock on `path`, held as long as the returned descriptor is open."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise StoreInUse(f"{path}: another engine has this store open; one writer at a time") from None
+    return fd
 
 
 def ingest_corpus(engine: Engine, owner_id: int, external_ids: Sequence[str], texts: Sequence[str],

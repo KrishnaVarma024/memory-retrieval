@@ -1,9 +1,13 @@
+import shutil
+import sqlite3
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from memret.embed import ModelSpec
 from memret.store import NewDocument, Store
-from memret.vector_store import CorruptIndex, VectorIndex, catch_up, checkpoint, dense_candidates, recover
+from memret.vector_store import CorruptIndex, VectorIndex, catch_up, checkpoint, dense_candidates, rebuild, recover
 
 MODEL = ModelSpec("test/model", "1", 4)
 
@@ -141,7 +145,8 @@ def test_checkpoint_saves_only_when_there_is_work(store, tmp_path):
     put(store, o, "x", "one", 1)
     assert checkpoint(store, index, tmp_path / "i") == 1
     assert VectorIndex.load(tmp_path / "i").ids.tolist() == [1]
-    assert store.con.execute("SELECT count(*) FROM outbox WHERE done_at IS NULL").fetchone() == (0,)
+    assert store.con.execute("SELECT count(*) FROM outbox").fetchone() == (0,)  # pruned: the file includes it
+    assert store.pruned_through() == store.last_outbox_id() == 1
     assert checkpoint(store, index, tmp_path / "i") == 0
 
 
@@ -158,3 +163,100 @@ def test_dense_candidates_skip_dead_and_foreign_chunks_without_losing_depth(stor
     assert 1 not in ids.tolist() and len(ids) == 2  # d0 (chunk 1) skipped, the depth still filled
     assert set(ids.tolist()) <= {3, 5}  # only owner a's live chunks
     assert np.all(np.diff(scores) <= 0)
+
+
+def test_a_new_row_after_pruning_gets_the_next_id_never_a_reused_one(store, tmp_path):
+    o = store.owner("a")
+    index, _ = recover(store, tmp_path / "i")
+    put(store, o, "x", "one", 1)
+    put(store, o, "y", "two", 2)
+    checkpoint(store, index, tmp_path / "i")
+    put(store, o, "z", "three", 3)
+    assert [r.id for r in store.outbox_after(0)] == [3]
+
+
+def test_a_failed_save_is_retried_and_nothing_is_pruned_past_the_file(store, tmp_path, monkeypatch):
+    o = store.owner("a")
+    index, _ = recover(store, tmp_path / "i")
+    put(store, o, "x", "one", 1)
+    real_save = VectorIndex.save
+
+    def full_disk(self, path):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(VectorIndex, "save", full_disk)
+    with pytest.raises(OSError):
+        checkpoint(store, index, tmp_path / "i")
+    assert (index.applied, index.saved) == (1, 0)  # applied in memory only
+    assert [r.id for r in store.outbox_after(0)] == [1]  # so the row the file lacks is kept
+    monkeypatch.setattr(VectorIndex, "save", real_save)
+    assert checkpoint(store, index, tmp_path / "i") == 0  # nothing new to apply, but the file is behind: save
+    assert VectorIndex.load(tmp_path / "i").applied == 1 and store.pruned_through() == 1
+
+
+def test_recover_rebuilds_an_index_from_a_different_history(tmp_path):
+    """Back up, write more and save the index, restore the backup, write different things.
+
+    The restore rewinds the outbox's and the chunks' ids, so the old index file
+    names outbox row 3 and chunks 2 and 3, all of which now exist, holding
+    different work. Only the nonce of row 3 shows it.
+    """
+    db = tmp_path / "m.sqlite"
+    s = Store(db, MODEL)
+    o = s.owner("a")
+    put(s, o, "a", "shared start", 1)
+    backup = sqlite3.connect(tmp_path / "backup.sqlite")
+    s.con.backup(backup)
+    backup.close()
+    put(s, o, "b", "old timeline", 2)
+    put(s, o, "c", "old timeline too", 3)
+    recover(s, tmp_path / "i")  # the file: outbox row 3, chunks 1 to 3 of the old timeline
+    s.close()
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
+    shutil.copyfile(tmp_path / "backup.sqlite", db)
+    s = Store(db, MODEL)
+    put(s, o, "d", "new timeline", 4)  # outbox row 2 and chunk 2, again
+    put(s, o, "e", "new timeline again", 5)  # outbox row 3 and chunk 3, again
+    index, how = recover(s, tmp_path / "i")
+    assert how.how.startswith("rebuilt: a different history")
+    assert index.ids.tolist() == rebuild(s).ids.tolist() == [1, 2, 3]
+    np.testing.assert_array_equal(index.vectors, np.vstack([vec(1), vec(4), vec(5)]))
+    s.close()
+
+
+def test_recover_rebuilds_when_rows_the_file_needs_were_pruned(store, tmp_path):
+    o = store.owner("a")
+    put(store, o, "x", "one", 1)
+    index, _ = recover(store, tmp_path / "i")
+    shutil.copyfile(tmp_path / "i", tmp_path / "old")  # the file at outbox row 1
+    put(store, o, "y", "two", 2)
+    checkpoint(store, index, tmp_path / "i")  # saved at 2, rows through 2 pruned
+    put(store, o, "z", "three", 3)
+    shutil.copyfile(tmp_path / "old", tmp_path / "i")  # the old file comes back, e.g. restored on its own
+    index, how = recover(store, tmp_path / "i")
+    assert how.how.startswith("rebuilt: it needs the outbox rows after 1")
+    assert index.ids.tolist() == [1, 2, 3]
+
+
+def test_recover_rebuilds_rather_than_skip_a_missing_outbox_row(store, tmp_path):
+    o = store.owner("a")
+    put(store, o, "x", "one", 1)
+    recover(store, tmp_path / "i")
+    put(store, o, "y", "two", 2)
+    put(store, o, "z", "three", 3)
+    store.con.execute("DELETE FROM outbox WHERE id = 2")  # lost work: replay would never add chunk 2
+    index, how = recover(store, tmp_path / "i")
+    assert how.how == "rebuilt: outbox row 2 is missing (the next one is 3)"
+    assert index.ids.tolist() == [1, 2, 3]
+
+
+def test_an_index_file_from_before_nonces_is_rebuilt_once(store, tmp_path):
+    o = store.owner("a")
+    put(store, o, "x", "one", 1)
+    index, _ = recover(store, tmp_path / "i")
+    index.nonce = None  # a version-1 file's header has no nonce
+    index.save(tmp_path / "i")
+    _, how = recover(store, tmp_path / "i")
+    assert how.how == "rebuilt: written before outbox rows had nonces, so its history can't be checked"
+    _, how = recover(store, tmp_path / "i")
+    assert how.how == "loaded"

@@ -87,7 +87,7 @@ def test_the_checks_catch_a_resurrected_vector(healthy, tmp_path):
     f = copy_of(healthy, tmp_path)
     index = VectorIndex.load(f / "store.index")
     ghost = VectorIndex(index.dim, index.fingerprint, np.r_[index.ids, index.ids.max() + 1000],
-                        np.vstack([index.vectors, index.vectors[:1]]), applied=index.applied)
+                        np.vstack([index.vectors, index.vectors[:1]]), applied=index.applied, nonce=index.nonce)
     ghost.save(f / "store.index")
     assert any("resurrected" in p for p in check(f, 7, 80, "FULL"))
 
@@ -103,8 +103,17 @@ def test_the_checks_catch_a_lost_document(healthy, tmp_path):
     assert any("documents differ" in p for p in problems)
 
 
+def test_the_checks_catch_an_index_file_recovery_failed_to_save(healthy, tmp_path, monkeypatch):
+    f = copy_of(healthy, tmp_path)
+    (f / "store.index").unlink()  # so recovery must rebuild and save
+    monkeypatch.setattr(VectorIndex, "save", lambda self, path: setattr(self, "saved", self.applied))  # it "saves"
+    problems = check(f, 7, 80, "FULL")
+    assert any("index file on disk" in p for p in problems)
+    assert not any("vector index differs" in p for p in problems)  # memory is right: only the file check sees it
+
+
 @pytest.mark.parametrize("point", ["store.put.written", "store.forget.committed", "index.save.tmp_written",
-                                   "worker.saved", "recover.loaded"])
+                                   "worker.saved", "store.prune.written", "store.prune.committed", "recover.loaded"])
 def test_a_crash_at_a_dangerous_point_loses_and_resurrects_nothing(healthy, tmp_path, point):
     assert point in POINTS
     f = copy_of(healthy, tmp_path)

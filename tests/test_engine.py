@@ -4,7 +4,7 @@ import pytest
 from memret.bm25 import BM25, InvertedIndex
 from memret.dense import ExactIndex
 from memret.embed import ModelSpec
-from memret.engine import Engine, ingest_corpus, whole, word_chunker
+from memret.engine import Engine, StoreInUse, ingest_corpus, whole, word_chunker
 from memret.hybrid import SHIPPED, FusionConfig, HybridSearcher
 from memret.text import DEFAULT
 
@@ -132,3 +132,59 @@ def test_reopening_recovers_writes_that_were_never_checkpointed(tmp_path):
     assert (e.recovery.how, e.recovery.replayed) == ("loaded", 2)
     assert e.index.ids.tolist() == [2]
     e.close()
+
+
+@pytest.mark.parametrize("erase", [False, True])
+def test_erase_takes_the_vector_out_of_the_index_file_and_the_log(tmp_path, erase):
+    """Without erase the forgotten vector is still in the index file (and old pages in the WAL); with it, nowhere.
+
+    The erase=False case is the control: it shows this test can see a leftover vector at all.
+    """
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    o = e.store.owner("a")
+    e.put(o, "file", "keep", "ordinary text about rivers")
+    e.put(o, "file", "secret", "zqxjv marker text")
+    e.checkpoint()
+    secret = embed(["zqxjv marker text"])[0].tobytes()
+    assert secret in (tmp_path / "m.index").read_bytes()
+    e.forget(o, "file", "secret", erase=erase)
+    on_disk = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    e.close()
+    holding = sorted(name for name, data in on_disk.items() if secret in data or b"zqxjv" in data)
+    if erase:
+        assert holding == []
+    else:
+        assert "m.index" in holding
+
+
+def test_retrying_an_interrupted_erase_finishes_it(tmp_path):
+    from memret.vector_store import VectorIndex
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    o = e.store.owner("a")
+    e.put(o, "file", "secret", "zqxjv marker text")
+    e.checkpoint()
+    e.forget(o, "file", "secret")  # as if killed just after the delete committed
+    assert 1 in VectorIndex.load(tmp_path / "m.index")
+    assert e.forget(o, "file", "secret", erase=True).document_id is None  # the retry: nothing left to delete...
+    assert len(VectorIndex.load(tmp_path / "m.index")) == 0  # ...but the erase still ran
+    e.close()
+
+
+def test_a_second_engine_on_the_same_store_is_refused(tmp_path):
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    with pytest.raises(StoreInUse):
+        Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    e.close()
+    Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed).close()  # free once closed
+
+
+def test_a_failed_open_releases_the_store(tmp_path, monkeypatch):
+    import memret.engine as engine_module
+
+    def broken(store, path):
+        raise RuntimeError("recovery failed")
+    monkeypatch.setattr(engine_module, "recover", broken)
+    with pytest.raises(RuntimeError, match="recovery failed"):
+        Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    monkeypatch.undo()
+    Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed).close()

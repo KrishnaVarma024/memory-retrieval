@@ -6,27 +6,30 @@
     "numpy": "2.5.5",
     "cpus": 2
   },
-  "seconds": 926.8,
+  "seconds": 910.4,
   "seed": 0,
   "synchronous": "FULL",
   "random_kills": 1000,
   "rounds_with_problems": 0,
-  "operations_acked": 238454,
+  "operations_acked": 216043,
   "killed_mid_run": 1000,
   "where_kills_landed": {
-    "store.put.begin": 222,
-    "store.put.written": 183,
-    "store.put.committed": 180,
-    "recover.replayed": 83,
-    "(before the first point)": 69,
-    "store.forget.written": 56,
+    "store.put.written": 199,
+    "store.put.begin": 172,
+    "store.put.committed": 133,
+    "engine.erase.saved": 105,
+    "recover.replayed": 72,
+    "(before the first point)": 58,
     "store.forget.committed": 49,
-    "worker.applied": 42,
-    "worker.marked": 32,
-    "store.forget.begin": 27,
-    "worker.saved": 26,
-    "index.save.replaced": 16,
-    "index.save.tmp_written": 15
+    "store.forget.written": 47,
+    "worker.applied": 47,
+    "index.save.replaced": 28,
+    "store.prune.written": 24,
+    "store.forget.begin": 23,
+    "store.prune.committed": 22,
+    "index.save.tmp_written": 18,
+    "worker.saved": 2,
+    "recover.begin": 1
   },
   "targeted": {
     "store.put.written": {
@@ -65,6 +68,16 @@
       "with_problems": 0
     },
     "worker.saved": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "store.prune.written": {
+      "kills": 10,
+      "crashed_at_point": 10,
+      "with_problems": 0
+    },
+    "store.prune.committed": {
       "kills": 10,
       "crashed_at_point": 10,
       "with_problems": 0

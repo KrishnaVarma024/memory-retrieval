@@ -11,12 +11,13 @@ at any moment. Phase 0 set the gate: **the process killed at random points
 "Lost" means an operation the store said had succeeded is not in effect after
 recovery. "Resurrected" means something that was deleted or replaced comes back:
 in a table, in either index, or in a search result. The second is the harder
-one, because a deleted document has copies in four places (rows, keyword
-postings, the vector index, SQLite's write-ahead log) and a crash can land
-between any two of them.
+one, because a deleted document has copies in five places (rows, keyword
+postings, the vector index in memory, the vector index's file, SQLite's
+write-ahead log) and a crash can land between any two of them.
 
-The short answer: both halves of the gate are met. 1,000 random kills and 100
-kills aimed at the ten most dangerous moments, zero problems; and on all three
+The short answer: both halves of the gate are met. 1,000 random kills and 120
+kills aimed at the twelve most dangerous moments, zero problems (re-run after
+the code review's fixes; the first run, before them, was also clean); and on all three
 datasets every test query's candidates, scores and ranks are bit-identical to
 Phase 3's. The price is search speed: on FiQA the store is about nine times
 slower than Phase 3's in-memory searcher (24 ms against 2.7 at the median).
@@ -25,9 +26,9 @@ slower than Phase 3's in-memory searcher (24 ms against 2.7 at the median).
 
 | Part | File | Notes |
 | --- | --- | --- |
-| Store | `store.py` | One SQLite file, the only source of truth: owners, documents, chunks, our own keyword postings, content-addressed embeddings with reference counts, and an outbox of work for the vector index. `put_document`, `put_documents`, `forget`, and BM25 scoring over the postings in Phase 1's exact order of operations. |
-| Vector index | `vector_store.py` | Exact search in memory, rows in chunk-id order; saved atomically with a checksum; `recover` loads it and replays the outbox after the last row it includes, or rebuilds it from SQLite. |
-| Engine | `engine.py` | The two together: `open` (runs recovery), `put`, `forget`, `checkpoint`, and Phase 3's hybrid search with SQLite as the source. |
+| Store | `store.py` | One SQLite file, the only source of truth: owners, documents, chunks, our own keyword postings, content-addressed embeddings with reference counts, and an outbox of work for the vector index, each row with a random nonce. `put_document`, `put_documents`, `forget`, `prune_outbox`, and BM25 scoring over the postings in Phase 1's exact order of operations. Schema version 2, migrated from 1 on open. |
+| Vector index | `vector_store.py` | Exact search in memory, rows in chunk-id order; saved atomically with a checksum; `recover` checks the file's history against the outbox, replays the rows after the last one it includes, or rebuilds it from SQLite. |
+| Engine | `engine.py` | The two together: `open` (takes the store's lock, runs recovery), `put`, `forget` (with `erase=True`: every copy on disk), `checkpoint`, and Phase 3's hybrid search with SQLite as the source. |
 | Crash tests | `crashpoints.py`, `crash.py` | Named points in the code where a crash can be forced; a harness that kills a writer 1,000 times, recovers and checks everything after every kill. |
 | Measurements | `fts5_check.py`, `evaluate_store.py` | FTS5 against our BM25; the store against Phase 3 on three datasets, and what it costs. |
 
@@ -37,13 +38,14 @@ slower than Phase 3's in-memory searcher (24 ms against 2.7 at the median).
 write:   chunk + embed (no lock held)
          BEGIN IMMEDIATE ─ document ─ chunks ─ postings ─ embeddings ─ outbox("index", ids) ─ COMMIT
                                                                                               │
-worker:  read outbox rows after the index's last ─ apply to the in-memory index ─ save file ─ mark done
+worker:  read outbox rows after the index's last ─ apply to the in-memory index ─ save file ─ prune those rows
                                                                                               │
 search:  BM25 over postings (SQLite) ─┐                                                       │
          cosine over the index ───────┼─ drop chunks SQLite no longer has ─ union ─ fuse ─ top k
          (chunks newer than the index: cosine from the vector stored in SQLite)
 
-open:    load index file ─ replay outbox rows after its id ─ save   (missing, damaged, foreign: rebuild from SQLite)
+open:    lock ─ load index file ─ check its history ─ replay outbox rows after its id ─ save ─ prune
+         (missing, damaged, other model, ahead, another history, needs pruned rows: rebuild from SQLite)
 ```
 
 ### SQLite is the truth; the vector index is derived
@@ -78,21 +80,68 @@ made safe on the read side, not closed:
 
 Without `AUTOINCREMENT`, SQLite gives a new row the largest rowid plus one, so
 deleting the newest row frees its id for the next insert. Delete the newest
-chunk, 812; crash before the worker removes its vector; insert a new chunk,
-which gets 812 again; the index
-already "has" 812, so the new chunk's add is skipped as a duplicate, and the
-old document's vector now answers for the new text. AUTOINCREMENT costs a
-lookup in `sqlite_sequence` per insert and closes that door.
+chunk, 812, and insert a new one before the worker runs: the new chunk gets 812
+again. Until the index catches up it still holds the old document's vector
+under 812, and because 812 is now alive in SQLite and present in the index,
+search scores the new text with the old vector, so a query that matches the
+deleted document can surface the new one. It heals: the outbox holds 'unindex
+812' before 'index 812', and replay applies them in that order. The harm is
+confined to the gap, but it is real, and `AUTOINCREMENT` closes it for the
+cost of a lookup in `sqlite_sequence` per insert.
+
+(An earlier version of this note said the new chunk's add would be skipped for
+good. It wouldn't; ordered replay repairs it. Ids *are* reused for good in one
+case, which `AUTOINCREMENT` can't prevent: a database restored from a backup,
+because the restore rewinds `sqlite_sequence` too. That case is the next
+section's.)
+
+The outbox's ids are never reused either, for a stronger reason: the index
+records "every row up to this id", so a new row with an old id would never be
+applied.
+
+### The index file names its history, not just its position
+
+Back up the database when its outbox is at row 100. Keep writing to 120 and
+save the index. Restore the backup and write rows 101 to 130, different work,
+with chunk ids handed out again from where the backup left off. The old index
+file says it includes row 120, and the database has a row 120, so position
+alone says "behind by 10, replay". Replaying onto it would leave vectors from
+the other timeline under chunk ids that now name different text, and no
+replay would ever remove them.
+
+So every outbox row carries a random 64-bit nonce, and the index file records
+the id *and* the nonce of the last row it includes. Recovery looks the row up:
+a different nonce means a different history, and the file is rebuilt from
+SQLite instead. Two timelines share every row up to the backup and none after
+it, so if they differ anywhere before the file's last row, they differ at that
+row too; one comparison is enough.
+
+### The outbox is pruned behind the saved file
+
+After each save, the rows the file includes are deleted, along with what they
+recorded (chunk ids and timestamps of deleted documents among them), and the
+id and nonce of the last one go into a one-row table. "The rows the file
+includes" means the id recorded *in the file on disk*, never the in-memory
+index's: a crash loses memory, and rows pruned past the file would be gone for
+good. If a save fails (a full disk), nothing is pruned and the next checkpoint
+saves again even with no new rows.
+
+That makes two more reasons for recovery to rebuild: a file whose last row is
+before the pruned point needs rows that no longer exist (an old index file
+restored on its own, say), and a gap between consecutive outbox ids means work
+went missing some other way. Ids are contiguous by construction: a rolled-back
+insert gives its `AUTOINCREMENT` id back, and only pruning deletes rows.
 
 ### The index file is replaced, never edited
 
 Written whole to a temporary name, flushed to disk, renamed over the old one,
-and the folder flushed so the rename itself survives. A file is therefore the
-old version or the new one, never half of each; a checksum at the end catches
-any other damage. Recovery rebuilds from SQLite when the file is missing,
-damaged, built with another model, or claims outbox rows this database never
-issued (a database restored from a backup, for example). It also deletes
-temporary files left by a save that was killed before its rename.
+and the folder flushed so the rename itself survives (both with `F_FULLFSYNC`
+on macOS). A file is therefore the old version or the new one, never half of
+each; a checksum at the end catches any other damage. Recovery rebuilds from
+SQLite when the file is missing, damaged, built with another model, claims
+outbox rows this database never issued, comes from a different history of this
+database (above), needs rows already pruned, or would replay across a gap. It
+also deletes temporary files left by a save that was killed before its rename.
 
 ### Our own postings table, not FTS5
 
@@ -128,16 +177,48 @@ documentation advises `WITHOUT ROWID` only for small rows).
 ### Durability settings
 
 WAL mode with `synchronous=FULL`: a commit returns after the log is flushed.
-`fullfsync` on top, because on macOS `fsync()` only hands data to the drive,
-whose cache a power cut empties; `F_FULLFSYNC` flushes the cache too. Linux
-ignores it. `secure_delete` overwrites deleted rows' bytes instead of only
-unlinking them, and `forget(checkpoint=True)` folds the write-ahead log into
-the database and truncates it, because the log keeps old copies of pages. A
-test writes a marker, forgets it, and checks the bytes are in neither file;
-the same test with `secure_delete` off finds them, which shows it can.
+The store checks that SQLite actually switched to WAL (some file systems can't
+support it, and it says so only in the pragma's result). `fullfsync` on top,
+because on macOS `fsync()` only hands data to the drive, whose cache a power
+cut empties; `F_FULLFSYNC` flushes the cache too. Linux ignores it.
 
 Embedding runs before `BEGIN`, never inside: a transaction holds SQLite's one
 write lock, and a slow model call inside it would block every other writer.
+
+### Forgetting, and erasing
+
+`forget` deletes a document and everything derived from it in one transaction,
+and search never returns it afterwards. Copies remain on disk for a while: the
+vector in the index file until the next checkpoint, old pages in the
+write-ahead log until the next WAL checkpoint, the outbox row naming its chunks
+until pruned. `secure_delete` makes sure the database file itself keeps no
+bytes of deleted rows.
+
+`Engine.forget(..., erase=True)` removes the rest before returning: the index
+catches up and is saved, so the vector leaves the file; the outbox is pruned;
+the log is folded into the database and truncated. If another connection is
+reading the log, SQLite can't truncate it and reports that in the checkpoint's
+result, so the store raises `CheckpointBlocked` instead of returning as if the
+log were empty. Erase runs even when the document is already gone, so retrying
+an erase that was interrupted finishes it. It isn't the default because it
+rewrites the whole index file, which bulk deletes shouldn't pay for per
+document.
+
+Two tests show it, each with a control that proves the test can see leftovers:
+a marker's bytes are in neither database file after a checkpointed forget, and
+found with `secure_delete` off; a forgotten vector's bytes are in no file after
+an erase, and found in the index file without it. Beyond this store's reach:
+backups, and blocks the file system freed when a file was replaced. The answer
+to those is per-tenant encryption keys (deleting the key erases every copy),
+which belongs with the service in Phase 7.
+
+### One writer, enforced
+
+Two processes on one store would each keep and save their own vector index, and
+with pruning one could delete outbox rows the other still needs. `Engine.open`
+takes an exclusive `flock` on `<index path>.lock` and raises `StoreInUse` if
+another engine holds it; the OS releases it when a process dies, so a crash
+never leaves a stale lock.
 
 ## The crash tests
 
@@ -151,8 +232,9 @@ parent                                     child (a fresh process each round)
 ```
 
 The operations are a fixed, seeded sequence over 24 documents: put a new
-version (55%), put the current version again (10%), forget (20%), checkpoint
-the vector index (15%). Every version of every document carries a unique marker
+version (55%), put the current version again (10%), forget (20%; every other
+one with `erase=True`), checkpoint the vector index and prune the outbox (15%).
+Every version of every document carries a unique marker
 word, so "this text is gone" can be checked by searching for it. The embedder
 is a hash of the text: crash safety doesn't depend on what vectors mean, and
 loading the model 1,000 times would take hours.
@@ -170,42 +252,56 @@ After every kill the parent checks:
    statistics equal a recount from the chunk text; embedding reference counts
    equal the chunks using them; the vector index holds exactly SQLite's chunks,
    each with its own vector; every live document is found first by its marker.
+5. **The file matches**: the index file on disk equals the recovered index
+   (ids, vectors, and the outbox row it includes, id and nonce), and the outbox
+   holds exactly the rows after the pruned point.
 
-A checker that never complains proves nothing, so three tests break a store on
-purpose (a lost posting, a vector for a chunk that doesn't exist, a lost
-document) and require the checker to say so.
+The search-result checks look for eight dead and eight live markers per round,
+drawn by a generator seeded per round, so the sample is reproducible and
+differs across rounds; the keyword and vector checks are full recounts.
+
+A checker that never complains proves nothing, so four tests break the store
+on purpose (a lost posting, a vector for a chunk that doesn't exist, a lost
+document, a recovery whose save writes nothing) and require the checker to say
+so.
 
 Random kills land mostly in the common states. To cover the rare ones, the
-code calls `crashpoints.hit("name")` at the ten moments where a crash is most
+code calls `crashpoints.hit("name")` at the twelve moments where a crash is most
 dangerous: between writing rows and committing, right after committing (before
 the caller hears of it), between applying outbox rows and saving the index,
-between writing the temporary file and renaming it, after renaming but before
-recording it, and inside recovery itself. `MEMRET_CRASH_AT=name:n` makes the
+between writing the temporary file and renaming it, after renaming, between
+deleting outbox rows and committing the prune, right after the prune, and
+inside recovery itself. `MEMRET_CRASH_AT=name:n` makes the
 process kill itself the n-th time it gets there; each point was hit ten times,
 each time in a fresh store with 40 operations of history.
 
 ### Results
 
-`reports/phase5/crash.md`:
+`reports/phase5/crash.md`, re-run after the code review's fixes (erasing,
+pruning, the history check, and the harness's own new checks):
 
-1,000 random kills on one store that lived through all of them, 238,454
+1,000 random kills on one store that lived through all of them, 216,043
 operations acknowledged along the way, fifteen minutes on a 2-CPU x86
 container. **Rounds with any problem: 0 of 1,000.** Where the kills landed, by
 the last named point the process had passed:
 
 | Last point passed | Kills |
 | --- | --- |
-| `store.put.begin` (preparing or inside a put's transaction) | 222 |
-| `store.put.written` (rows written, not yet committed) | 183 |
-| `store.put.committed` (committed, not yet acknowledged) | 180 |
-| `recover.replayed` (recovery done, before the first operation) | 83 |
-| none yet (starting up) | 69 |
-| `store.forget.written` / `.committed` / `.begin` | 56 / 49 / 27 |
-| `worker.applied` / `.marked` / `.saved` | 42 / 32 / 26 |
-| `index.save.replaced` / `.tmp_written` | 16 / 15 |
+| `store.put.written` (rows written, not yet committed) | 199 |
+| `store.put.begin` (preparing or inside a put's transaction) | 172 |
+| `store.put.committed` (committed, not yet acknowledged) | 133 |
+| `engine.erase.saved` (an erase saved the index, the log not yet truncated) | 105 |
+| `recover.replayed` (recovery done, before the first operation) | 72 |
+| none yet (starting up) | 58 |
+| `store.forget.committed` / `.written` / `.begin` | 49 / 47 / 23 |
+| `worker.applied` / `.saved` | 47 / 2 |
+| `index.save.replaced` / `.tmp_written` | 28 / 18 |
+| `store.prune.written` / `.committed` | 24 / 22 |
+| `recover.begin` | 1 |
 
-The rare moments got few random kills (15 between writing the index file and
-renaming it), which is what the aimed kills are for:
+The rare moments got few random kills (18 between writing the index file and
+renaming it, 2 between saving it and pruning), which is what the aimed kills
+are for:
 
 | Point | Kills | Died there | With problems |
 | --- | --- | --- | --- |
@@ -217,13 +313,23 @@ renaming it), which is what the aimed kills are for:
 | `index.save.tmp_written` | 10 | 10 | 0 |
 | `index.save.replaced` | 10 | 10 | 0 |
 | `worker.saved` | 10 | 10 | 0 |
+| `store.prune.written` | 10 | 10 | 0 |
+| `store.prune.committed` | 10 | 10 | 0 |
 | `recover.loaded` | 10 | 10 | 0 |
 | `recover.replayed` | 10 | 10 | 0 |
 
-Before these numbers, the harness found two bugs, both in itself: the dead-text
+The first run, on the code as first merged (534757a), was also clean: 1,000
+random kills with 238,454 operations acknowledged, and 10 aimed at each of the
+ten points it had then. It acknowledged more operations in the same time
+because nothing erased.
+
+Before the first run, the harness found two bugs, both in itself: the dead-text
 check matched `mk15x1` inside the live marker `mk15x12` (it now matches whole
 words), and the aimed kills at recovery points asked for the second visit to a
-point recovery passes only once.
+point recovery passes only once. The code review then found three blind spots:
+it never compared the index file with the recovered index, its sampled markers
+were the same few every round, and its workload never exercised erasing or
+pruning. All three are fixed in the run above.
 
 ### What SIGKILL tests and what it doesn't
 
@@ -310,7 +416,7 @@ that a damaged file is never a problem, only a slower start.
 | An FTS5 external-content table, `porter unicode61` | Our own postings table | FTS5 can't reproduce Phase 3's rankings (above) |
 | FAISS, exact then HNSW, updated by the worker | Exact search in NumPy | Phase 2 shipped exact search: 57,638 vectors in a few ms, never wrong, and a delete is a real removal, not an HNSW tombstone filtered at query time |
 | Documents unique on (owner, source, id, content hash): every new text a new row | One live version per (owner, source, id), replaced atomically | Keeping old versions searchable is Phase 6's facts-over-time question, with its own semantics |
-| `INTEGER PRIMARY KEY` ids | `AUTOINCREMENT` for chunks and the outbox | A reused chunk id can make the vector index serve a deleted text's vector (above) |
+| `INTEGER PRIMARY KEY` ids | `AUTOINCREMENT` for chunks and the outbox | A reused chunk id lets the vector index score new text with a deleted text's vector until it catches up; a reused outbox id would never be applied (above) |
 | Chunks removed by `ON DELETE CASCADE` | Explicit deletes, in order | A cascade would leave document frequencies, statistics and reference counts wrong |
 | Sources: file, chat, memory | Plus `corpus`, for benchmark collections | The parity runs load whole corpora |
 | A memories table, `chunks.occurred_at`, an `extract` outbox operation | Deferred to Phase 6 | Nothing extracts facts yet; unused schema is untested schema |
@@ -330,24 +436,30 @@ size apart from the WAL checkpoint.
 
 **What happens on failure?** A crash anywhere is recovered on the next open: a
 transaction either committed or didn't, and the index is replayed or rebuilt. A
-damaged or foreign index file is rebuilt from SQLite. A failed write (disk full,
-a constraint) rolls back whole, and the store's cache of term ids forgets what
-the failed transaction created; a test checks that. Two processes writing one
-store are not supported: SQLite would serialise their transactions, but both
-would maintain and save the vector index. Phase 7's service runs one writer.
+damaged or foreign index file is rebuilt from SQLite, and so is one from a
+different history of the same database (a restore from backup) or one that
+needs outbox rows already pruned. A failed write (disk full, a constraint)
+rolls back whole, the original error reaches the caller, and the store's cache
+of term ids forgets what the failed transaction created; a test checks that. A
+failed index save prunes nothing and is retried at the next checkpoint. An
+erase that can't truncate the log says so. A second process opening the store
+is refused by a lock; Phase 7's service runs one writer.
 
-**How do we know it is correct?** 1,000 random kills and 100 aimed ones, each
-followed by a full recount of everything derived; a checker shown to catch
-three kinds of damage; bit-identical candidates against Phase 3 on 1,271 test
-queries; BM25 compared with Phase 1's to the last bit after inserts, replaces
-and deletes; a deleted marker's bytes searched for in the files. 259 tests.
+**How do we know it is correct?** 1,000 random kills and 120 aimed ones, each
+followed by a full recount of everything derived and a comparison of the index
+file with the recovered index; a checker shown to catch four kinds of damage;
+bit-identical candidates against Phase 3 on 1,271 test queries; BM25 compared
+with Phase 1's to the last bit after inserts, replaces and deletes; a deleted
+marker's bytes and a forgotten vector's bytes searched for in the files, each
+with a control; the restore-then-diverge scenario replayed with SQLite's backup
+API. 277 tests.
 
 **What would we change?** Packed posting lists, for search speed. A background
-checkpoint for the write-ahead log. Pruning outbox rows the index has saved
-(today the outbox grows forever). A database identity in the index file's
-header, so a backup restored after more writes is detected, not only one that
-is behind. And a power-loss test with LazyFS before claiming durability beyond
-process crashes.
+checkpoint for the write-ahead log, with backpressure. Per-owner statistics and
+deduplication, so tenants can't learn about each other through scores or
+timing. And a power-loss test with LazyFS before claiming durability beyond
+process crashes. (The code review after this phase added outbox pruning, the
+history check, erasure and the writer lock: the section above describes them.)
 
 ## Limits
 
@@ -355,10 +467,12 @@ process crashes.
   not written.
 - The crash run used an x86 container; the timings, the 4-CPU ARM VM. That VM's
   disk is virtual, so what its flushes guarantee depends on the host.
-- One writer process. Concurrent readers are possible with WAL but untested.
-- The outbox is never pruned.
-- Restore detection catches an index ahead of its database, not one from a
-  different history with a lower id.
+- One writer process, enforced by a lock. Concurrent readers are possible with
+  WAL but untested.
+- Erasure reaches this store's files only: not backups, and not blocks the file
+  system freed when a file was replaced.
+- BM25 statistics and content-addressed vectors are shared by every owner in a
+  store, so one owner's data can shift, or reveal itself in, another's results.
 - `put` decides "unchanged" by the text's hash, so re-putting the same text with
   a different chunker keeps the old chunks.
 - The crash tests use synthetic documents and a fake embedder.
