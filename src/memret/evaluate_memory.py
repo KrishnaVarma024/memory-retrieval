@@ -5,6 +5,8 @@
                  --max-calls caps the API calls, retries included)
     longmemeval  past-chat retrieval on LongMemEval_S: BM25, dense, hybrid;
                  --per-type N for a fixed sample of N questions per type (0: all 470)
+    paired       retrievers compared question by question, from a longmemeval report (--report);
+                 the longmemeval part does this itself when it runs more than one retriever
 
     uv run python -m memret.evaluate_memory --part temporal
     ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction --max-calls 200
@@ -20,6 +22,7 @@ import os
 import platform
 import time
 from collections import defaultdict
+from math import comb
 from pathlib import Path
 
 import numpy as np
@@ -137,6 +140,13 @@ def longmemeval(retrievers: list[str], per_type: int, path: Path) -> None:
     summary = {r: {m: mean(per_q, r, m) for m in metrics} for r in retrievers}
     by_type = {t: {r: {m: mean([x for x in per_q if x["type"] == t], r, m) for m in metrics} for r in retrievers}
                for t in sorted({x["type"] for x in per_q})}
+    # What each other part would have to read: dense embeds every distinct turn once; extraction reads user turns.
+    turns = {t.text for q in chosen for s in q.sessions for t in s.turns}
+    user = defaultdict(set)
+    for q in chosen:
+        user[q.type].update(t.text for s in q.sessions for t in s.turns if t.role == "user")
+    sizes = {"distinct_turns": len(turns), "distinct_user_turns": len(set().union(*user.values())),
+             "distinct_user_turns_by_type": {t: len(v) for t, v in sorted(user.items())}}
     tag = "all" if not per_type else f"sample{per_type}"
     name = f"longmemeval-{'-'.join(retrievers)}-{tag}"
     lines = [f"| Retriever | {' | '.join(metrics)} |", "| --- |" + " --- |" * len(metrics)]
@@ -149,30 +159,74 @@ def longmemeval(retrievers: list[str], per_type: int, path: Path) -> None:
         type_lines.append(f"| {t} | {count} | " + " | ".join(f"{v[r]['session_any@5']:.3f}" for r in retrievers) + " |")
     seconds = round(time.perf_counter() - start, 1)
     _write(name, {"retrievers": retrievers, "questions": len(per_q), "per_type": per_type, "summary": summary,
-                  "by_type": by_type, "per_question": per_q, "machine": machine(), "seconds": seconds,
+                  "by_type": by_type, "per_question": per_q, "machine": machine(), "seconds": seconds, **sizes,
                   "bm25": {"k1": 0.9, "b": 0.4}, "embedding_model": BGE_SMALL.fingerprint if vectors_needed else None},
            f"# Phase 6: LongMemEval_S retrieval ({', '.join(retrievers)})\n\n{len(per_q)} questions "
            f"({'all non-abstention' if not per_type else f'{per_type} per type, seed 0'}), each searched over its own "
            f"history of about 50 sessions. Turns are ranked; a session ranks at its best turn. Machine: {machine()}; "
            f"{seconds:.0f} s.\n\n" + "\n".join(lines) + "\n\n" + "\n".join(type_lines) + "\n\n"
            "session_any@k: at least one right session in the top k. session_all@k: all of them. "
-           "turn_any@10: a turn labelled as holding the answer in the top 10 turns.\n")
+           "turn_any@10: a turn labelled as holding the answer in the top 10 turns.\n\n"
+           f"Distinct turns in these histories: {sizes['distinct_turns']:,} (what dense embeds). Distinct user turns: "
+           f"{sizes['distinct_user_turns']:,} (what fact extraction would read, one model call each), of which "
+           f"{sizes['distinct_user_turns_by_type'].get('knowledge-update', 0):,} in the knowledge-update questions.\n")
     print(json.dumps(summary, indent=1))
+    if len(retrievers) > 1:
+        paired(OUT / f"{name}.json")
+
+
+def sign_test(better: int, worse: int) -> float:
+    """Two-sided sign test on the questions where two retrievers differ; ties carry no information."""
+    n, k = better + worse, min(better, worse)
+    return 1.0 if n == 0 else min(1.0, 2 * sum(comb(n, i) for i in range(k + 1)) / 2 ** n)
+
+
+def paired(report: Path) -> None:
+    """Question-by-question comparison of every pair of retrievers in a LongMemEval report: <report>-paired.md.
+
+    A sample of 60 can't show a 0.02 difference in a mean; counting the
+    questions each retriever wins, and asking how likely that split is by
+    chance, can show whether one is reliably better.
+    """
+    data = json.loads(report.read_text())
+    rs, per_q = data["retrievers"], data["per_question"]
+    rows = []
+    for i, a in enumerate(rs):
+        for b in rs[i + 1:]:
+            for m in ("session_any@5", "session_all@10", "session_ndcg@10", "turn_any@10"):
+                pairs = [(q[a][m], q[b][m]) for q in per_q if m in q[a] and m in q[b]]
+                better = sum(1 for x, y in pairs if y > x + 1e-12)
+                worse = sum(1 for x, y in pairs if y < x - 1e-12)
+                rows.append({"a": a, "b": b, "metric": m, "questions": len(pairs), "b_better": better,
+                             "b_worse": worse, "sign_test_p": sign_test(better, worse)})
+    name = report.stem + "-paired"
+    lines = ["| Comparison | Metric | Questions where the second is better | Worse | Tied | Sign test p |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {r['b']} vs {r['a']} | {r['metric']} | {r['b_better']} | {r['b_worse']} | "
+              f"{r['questions'] - r['b_better'] - r['b_worse']} | {r['sign_test_p']:.3f} |" for r in rows]
+    _write(name, {"report": report.name, "comparisons": rows},
+           f"# Phase 6: LongMemEval_S, retrievers compared question by question\n\nFrom `{report.name}` "
+           f"({len(per_q)} questions). Two-sided sign test over the questions where the two differ.\n\n"
+           + "\n".join(lines) + "\n")
+    print(f"wrote {OUT / name}.md")
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--part", required=True, choices=["temporal", "extraction", "longmemeval"])
+    p.add_argument("--part", required=True, choices=["temporal", "extraction", "longmemeval", "paired"])
     p.add_argument("--model", default="claude-haiku-5-5")
     p.add_argument("--max-calls", type=int, default=200)
     p.add_argument("--retrievers", default="bm25")
     p.add_argument("--per-type", type=int, default=0)
     p.add_argument("--data", type=Path, default=Path("data/longmemeval/longmemeval_s_cleaned.json"))
+    p.add_argument("--report", type=Path, help="for --part paired: a longmemeval report's .json")
     a = p.parse_args()
     if a.part == "temporal":
         temporal()
     elif a.part == "extraction":
         extraction(a.model, a.max_calls)
+    elif a.part == "paired":
+        paired(a.report)
     else:
         longmemeval(a.retrievers.split(","), a.per_type, a.data)
 
