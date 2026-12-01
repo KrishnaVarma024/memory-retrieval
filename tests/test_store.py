@@ -237,7 +237,7 @@ def test_a_version_1_database_migrates_to_the_schema_a_new_one_gets(tmp_path):
     old.close()
     migrated, fresh = Store(tmp_path / "old.sqlite", MODEL), Store(tmp_path / "new.sqlite", MODEL)
     assert _schema(migrated) == _schema(fresh)
-    assert migrated.con.execute("PRAGMA user_version").fetchone() == (2,)
+    assert migrated.con.execute("PRAGMA user_version").fetchone() == (3,)  # through 2 to the current
     assert migrated.con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     rows = migrated.outbox_after(0)
     assert [(r.id, r.op, r.chunks) for r in rows] == [(1, "index", (1,)), (2, "index", (2,)), (3, "unindex", (1,))]

@@ -72,7 +72,7 @@ from . import crashpoints
 from .embed import ModelSpec
 from .text import DEFAULT, Analyzer
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SOURCES = ("file", "chat", "memory", "corpus")
 
 SCHEMA = """
@@ -167,6 +167,64 @@ CREATE TABLE outbox_pruned (
   nonce   TEXT NOT NULL
 );
 INSERT INTO outbox_pruned VALUES (1, 0, '');
+""" + "\n"  # Phase 6's tables follow (MEMORY_SCHEMA), so a new database is version 3 in one go
+
+
+# Phase 6: agent memory. Added by migration 2 -> 3, so an existing store keeps everything it has.
+MEMORY_SCHEMA = """
+-- A chat turn is a document (source 'chat'); this is what it has beyond its chunks.
+CREATE TABLE turns (
+  document_id INTEGER PRIMARY KEY REFERENCES documents(id),
+  owner_id    INTEGER NOT NULL REFERENCES owners(id),
+  session_id  TEXT NOT NULL,
+  position    INTEGER NOT NULL CHECK (position >= 0),
+  role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  text        TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,              -- when it was said: the default valid time of what it states
+  UNIQUE (owner_id, session_id, position)
+);
+CREATE INDEX turns_time ON turns(owner_id, occurred_at);
+
+-- Turns waiting for fact extraction: an outbox with its own consumer (the vector index has the other).
+CREATE TABLE extraction_queue (
+  turn_id     INTEGER PRIMARY KEY REFERENCES turns(document_id),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  next_try_at TEXT,                       -- NULL: gave up after too many failures
+  last_error  TEXT
+);
+
+-- What extraction found: the log every memory is derived from (timeline.py).
+CREATE TABLE assertions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id    INTEGER NOT NULL REFERENCES owners(id),
+  turn_id     INTEGER NOT NULL REFERENCES turns(document_id),
+  slot        TEXT NOT NULL,              -- e.g. 'home_city'; '' for a standalone fact
+  value       TEXT NOT NULL,              -- normalised: equal values say the same thing
+  text        TEXT NOT NULL,              -- the fact as extracted: what search shows
+  valid_from  TEXT NOT NULL,              -- valid time
+  recorded_at TEXT NOT NULL               -- record time
+);
+CREATE INDEX assertions_turn ON assertions(turn_id);
+CREATE INDEX assertions_key ON assertions(owner_id, slot, value);
+
+-- One searchable document per distinct fact: a slot's value, or a standalone fact.
+CREATE TABLE memories (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id    INTEGER NOT NULL REFERENCES owners(id),
+  slot        TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id),
+  UNIQUE (owner_id, slot, value)
+);
+-- When each memory held (valid time), as believed over record time. Derived: timeline.beliefs.
+CREATE TABLE memory_beliefs (
+  memory_id     INTEGER NOT NULL REFERENCES memories(id),
+  valid_from    TEXT NOT NULL,
+  valid_to      TEXT,
+  recorded_from TEXT NOT NULL,
+  recorded_to   TEXT
+);
+CREATE INDEX memory_beliefs_memory ON memory_beliefs(memory_id);
 """
 
 # Version 1 (Phase 5 as first merged) to 2: outbox rows get nonces, done_at goes, pruning is recorded.
@@ -300,17 +358,18 @@ class Store:
         version = self.con.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             return
-        if version not in (0, 1):
+        if version not in (0, 1, 2):
             raise RuntimeError(f"{self.path} has schema version {version}; this code knows {SCHEMA_VERSION}")
         with self._write():
             if version == 0:
                 self._run(SCHEMA)
-            else:
+            if version == 1:
                 seq = self.con.execute("SELECT seq FROM sqlite_sequence WHERE name = 'outbox'").fetchone()
                 self._run(MIGRATE_1_TO_2)
                 self.con.execute("DELETE FROM sqlite_sequence WHERE name IN ('outbox', 'outbox_v2')")
                 if seq is not None:
                     self.con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('outbox', ?)", seq)
+            self._run(MEMORY_SCHEMA)  # 2 -> 3, and part of every new database
             self.con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _run(self, script: str) -> None:
@@ -360,6 +419,27 @@ class Store:
             self._term_ids.pop(term, None)
         if crash_label:
             crashpoints.hit(f"{crash_label}.committed")
+
+    @contextmanager
+    def transaction(self, crash_label: str = "") -> Iterator[None]:
+        """One write transaction (BEGIN IMMEDIATE ... COMMIT), for layers built on the store (memory.py).
+
+        Inside it, put_in_transaction and forget_in_transaction do what
+        put_document and forget do, as part of the caller's transaction.
+        """
+        with self._write(crash_label):
+            yield
+
+    def put_in_transaction(self, doc: NewDocument) -> PutResult:
+        if not self._in_txn:
+            raise RuntimeError("put_in_transaction needs an open Store.transaction()")
+        self._validate(doc)
+        return self._put(doc)
+
+    def forget_in_transaction(self, owner_id: int, source: str, external_id: str) -> ForgetResult:
+        if not self._in_txn:
+            raise RuntimeError("forget_in_transaction needs an open Store.transaction()")
+        return self._forget(owner_id, source, external_id)
 
     @contextmanager
     def read(self) -> Iterator[None]:
@@ -444,15 +524,19 @@ class Store:
         """
         crashpoints.hit("store.forget.begin")
         with self._write("store.forget"):
-            row = self.con.execute("SELECT id FROM documents WHERE owner_id = ? AND source = ? AND external_id = ?",
-                                   (owner_id, source, external_id)).fetchone()
-            if row is None:
-                return ForgetResult(None)
-            removed = self._remove_chunks(row[0])
-            self.con.execute("DELETE FROM documents WHERE id = ?", (row[0],))
-            self._outbox("unindex", removed)
+            result = self._forget(owner_id, source, external_id)
         if checkpoint:
             self.checkpoint_wal()
+        return result
+
+    def _forget(self, owner_id: int, source: str, external_id: str) -> ForgetResult:
+        row = self.con.execute("SELECT id FROM documents WHERE owner_id = ? AND source = ? AND external_id = ?",
+                               (owner_id, source, external_id)).fetchone()
+        if row is None:
+            return ForgetResult(None)
+        removed = self._remove_chunks(row[0])
+        self.con.execute("DELETE FROM documents WHERE id = ?", (row[0],))
+        self._outbox("unindex", removed)
         return ForgetResult(row[0], tuple(removed))
 
     def checkpoint_wal(self) -> None:
