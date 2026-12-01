@@ -1,0 +1,136 @@
+import io
+import json
+import urllib.error
+
+import pytest
+
+from memret.extract import (ClaudeExtractor, ExtractionFailed, ExtractionStopped, Fact, ScriptedExtractor, Turn,
+                            iso_time, make_fact, normalise, parse_facts)
+
+TURN = Turn("s1", 3, "user", "I moved to Atlanta last week.", "2026-03-10T09:00:00Z")
+
+
+def reply(text: str) -> bytes:
+    return json.dumps({"content": [{"type": "text", "text": text}],
+                       "usage": {"input_tokens": 100, "output_tokens": 20}}).encode()
+
+
+class Transport:
+    """Plays back a list of outcomes: bytes to return, or an exception to raise."""
+
+    def __init__(self, *outcomes):
+        self.outcomes, self.requests = list(outcomes), []
+
+    def __call__(self, request, timeout):
+        self.requests.append(json.loads(request.data))
+        out = self.outcomes.pop(0)
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", code, "x", {}, io.BytesIO(b""))
+
+
+def claude(transport, **kw):
+    return ClaudeExtractor(api_key="test-key", transport=transport, sleep=lambda s: None, **kw)
+
+
+def test_normalise_makes_trivially_different_values_equal():
+    assert normalise("  Atlanta. ") == normalise("ATLANTA") == "atlanta"
+    assert normalise("New   York") == "new york"
+
+
+def test_dates_are_normalised_and_impossible_ones_rejected():
+    assert iso_time("2026-03-01") == "2026-03-01T00:00:00Z"
+    assert iso_time("2026-03-01 09:30") == "2026-03-01T09:30:00Z"
+    with pytest.raises(ValueError):
+        iso_time("2026-02-30")
+    with pytest.raises(ValueError):
+        iso_time("March 1st")
+
+
+def test_make_fact_checks_slots_and_values():
+    assert make_fact("Lives in Atlanta", "home_city", "Atlanta.") == Fact("Lives in Atlanta", "home_city", "atlanta")
+    assert make_fact("Thesis due 5 Dec", "deadline:thesis", "2026-12-05").slot == "deadline:thesis"
+    assert make_fact("Likes jazz") == Fact("Likes jazz", "", "likes jazz")
+    for bad in [("x", "hometown", "a"), ("x", "home_city", ""), ("", None, None)]:
+        with pytest.raises(ValueError):
+            make_fact(*bad)
+
+
+def test_a_bad_fact_inside_a_good_reply_is_repaired_not_fatal():
+    notes = []
+    facts = parse_facts('Here you go: {"facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta"},'
+                        ' {"text": "Grew up in Ohio", "slot": "hometown", "value": "Ohio"},'
+                        ' {"text": "Starts at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "soon"},'
+                        ' {"text": ""}]}', notes)
+    assert [(f.slot, f.value, f.valid_from) for f in facts] == [
+        ("home_city", "atlanta", None), ("", "grew up in ohio", None), ("employer", "stripe", None)]
+    assert len(notes) == 3
+
+
+@pytest.mark.parametrize("text", ["no json here", '{"fact": []}', '["a list"]'])
+def test_a_reply_that_isnt_the_schema_is_an_error(text):
+    with pytest.raises(ValueError):
+        parse_facts(text)
+
+
+def test_claude_sends_the_turn_and_parses_the_reply():
+    t = Transport(reply('{"facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta",'
+                        ' "valid_from": "2026-03-03"}]}'))
+    x = claude(t)
+    assert x.extract(TURN, [], ["home_city"]) == [Fact("Lives in Atlanta", "home_city", "atlanta", "2026-03-03T00:00:00Z")]
+    sent = t.requests[0]
+    assert sent["temperature"] == 0 and "I moved to Atlanta" in sent["messages"][0]["content"]
+    assert "NOW: 2026-03-10" in sent["messages"][0]["content"] and "KNOWN_SLOTS: home_city" in sent["messages"][0]["content"]
+    assert x.usage == {"input_tokens": 100, "output_tokens": 20}
+
+
+def test_transient_errors_are_retried_then_succeed():
+    t = Transport(http_error(529), urllib.error.URLError("timed out"), reply('{"facts": []}'))
+    x = claude(t, retries=3)
+    assert x.extract(TURN, [], []) == [] and x.calls == 3
+
+
+def test_transient_errors_past_the_retries_fail_the_turn_not_the_run():
+    x = claude(Transport(http_error(500), http_error(500)), retries=1)
+    with pytest.raises(ExtractionFailed):
+        x.extract(TURN, [], [])
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
+def test_a_rejected_request_stops_the_run(code):
+    with pytest.raises(ExtractionStopped):
+        claude(Transport(http_error(code))).extract(TURN, [], [])
+
+
+def test_the_call_budget_is_never_exceeded():
+    x = claude(Transport(*[reply('{"facts": []}')] * 5), max_calls=2)
+    x.extract(TURN, [], [])
+    x.extract(TURN, [], [])
+    with pytest.raises(ExtractionStopped):
+        x.extract(TURN, [], [])
+    assert x.calls == 2
+
+
+def test_no_key_stops_before_any_call():
+    x = ClaudeExtractor(api_key="", transport=Transport())
+    with pytest.raises(ExtractionStopped):
+        x.extract(TURN, [], [])
+    assert x.calls == 0
+
+
+def test_a_malformed_reply_is_a_retryable_failure():
+    with pytest.raises(ExtractionFailed):
+        claude(Transport(reply("Sorry, I can't help with that."))).extract(TURN, [], [])
+
+
+def test_scripted_extractor_plays_back_and_can_fail_first():
+    facts = {("s1", 3): [make_fact("Lives in Atlanta", "home_city", "Atlanta")]}
+    x = ScriptedExtractor(facts, fail={("s1", 3): 1})
+    with pytest.raises(ExtractionFailed):
+        x.extract(TURN, [], [])
+    assert x.extract(TURN, [], []) == facts[("s1", 3)]
+    assert x.extract(Turn("s1", 4, "user", "hi", TURN.occurred_at), [], []) == []
