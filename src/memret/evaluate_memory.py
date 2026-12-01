@@ -67,10 +67,13 @@ def temporal() -> None:
 
 
 def extraction(model: str, max_calls: int) -> None:
-    from .extract import ClaudeExtractor
+    from .extract import ClaudeExtractor, ExtractionStopped
     extractor = ClaudeExtractor(model, max_calls=max_calls)
     start = time.perf_counter()
-    runs = run_suite(lambda scenario: extractor, fake_embed(FAKE.dim), FAKE)
+    try:
+        runs = run_suite(lambda scenario: extractor, fake_embed(FAKE.dim), FAKE)
+    except ExtractionStopped as err:  # no key, a rejected key or model, the budget spent: no report, say why
+        raise SystemExit(f"extraction stopped after {extractor.calls} API calls: {err}") from None
     rows, table = _suite_tables(runs)
     per_turn, totals = [], defaultdict(int)
     for scenario, run in zip(load_suite(), runs):

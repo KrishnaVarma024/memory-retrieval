@@ -29,8 +29,8 @@ class Transport:
         return out
 
 
-def http_error(code):
-    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", code, "x", {}, io.BytesIO(b""))
+def http_error(code, body=b""):
+    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", code, "x", {}, io.BytesIO(body))
 
 
 def claude(transport, **kw):
@@ -104,6 +104,14 @@ def test_transient_errors_past_the_retries_fail_the_turn_not_the_run():
 def test_a_rejected_request_stops_the_run(code):
     with pytest.raises(ExtractionStopped):
         claude(Transport(http_error(code))).extract(TURN, [], [])
+
+
+def test_a_rejected_request_says_what_the_api_said():
+    body = b'{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-nope"}}'
+    with pytest.raises(ExtractionStopped, match="not_found_error: model: claude-nope"):
+        claude(Transport(http_error(404, body))).extract(TURN, [], [])
+    with pytest.raises(ExtractionStopped, match="<html>bad gateway"):
+        claude(Transport(http_error(400, b"<html>bad gateway</html>"))).extract(TURN, [], [])
 
 
 def test_the_call_budget_is_never_exceeded():

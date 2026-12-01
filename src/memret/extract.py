@@ -205,13 +205,30 @@ class ClaudeExtractor:
                 return reply
             except urllib.error.HTTPError as err:
                 if err.code not in (408, 409, 429) and err.code < 500:
-                    raise ExtractionStopped(f"HTTP {err.code}: the request was rejected; check the key and model") from None
-                error = f"HTTP {err.code}"
+                    raise ExtractionStopped(f"HTTP {err.code} from the API, which said: {_api_error(err)}") from None
+                error = f"HTTP {err.code}: {_api_error(err)}"
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
                 error = f"{type(err).__name__}: {err}"
             if attempt < self.retries:
                 self.sleep(self.rng.uniform(0, min(20.0, 1.0 * 2 ** attempt)))  # full jitter
         raise ExtractionFailed(f"gave up after {self.retries + 1} attempts: {error}")
+
+
+def _api_error(err: urllib.error.HTTPError) -> str:
+    """The API's own explanation of an error (its type and message), so a rejected run says why.
+
+    The body is {"type": "error", "error": {"type": ..., "message": ...}}; it
+    never echoes the key. Anything else is shown as its first 300 characters.
+    """
+    try:
+        raw = err.read(4096).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a body we can't read is no reason to lose the status code
+        return "(no readable body)"
+    try:
+        detail = json.loads(raw)["error"]
+        return f"{detail.get('type', 'error')}: {detail.get('message', '')}"[:300]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return raw[:300] or "(empty body)"
 
 
 def _urlopen(request: urllib.request.Request, timeout: float) -> bytes:
