@@ -260,7 +260,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 277 tests, a few seconds, no network
+uv run pytest -q                              # 280 tests, a few seconds, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -510,7 +510,7 @@ src/memret/
     crash.py       command: kill a writer 1,000 times, recover, check nothing was lost or came back
     fts5_check.py  command: SQLite's FTS5 against our BM25
     evaluate_store.py   command: the store against Phase 3 on three datasets, and what it costs
-tests/             277 tests
+tests/             280 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands

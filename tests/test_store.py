@@ -287,3 +287,22 @@ def test_a_checkpoint_blocked_by_a_reader_raises_instead_of_pretending(tmp_path)
     s.checkpoint_wal()  # the retry the error asks for
     assert (tmp_path / "m.sqlite-wal").stat().st_size == 0
     s.close()
+
+
+def test_outbox_times_are_read_as_utc_whatever_the_local_time_zone(store):
+    import os
+    import time
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Kolkata"  # 5 h 30 min from UTC: time.mktime would be off by that much
+    time.tzset()
+    try:
+        before = time.time()
+        store.put_document(doc(store.owner("a"), "x", "text"))
+        assert before - 1 <= store.outbox_written_at(1) <= time.time()
+        assert store.outbox_written_at(2) is None
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()

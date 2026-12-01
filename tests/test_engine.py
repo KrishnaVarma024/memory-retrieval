@@ -1,10 +1,12 @@
+import time
+
 import numpy as np
 import pytest
 
 from memret.bm25 import BM25, InvertedIndex
 from memret.dense import ExactIndex
 from memret.embed import ModelSpec
-from memret.engine import Engine, StoreInUse, ingest_corpus, whole, word_chunker
+from memret.engine import Engine, Lag, StoreInUse, ingest_corpus, whole, word_chunker
 from memret.hybrid import SHIPPED, FusionConfig, HybridSearcher
 from memret.text import DEFAULT
 
@@ -188,3 +190,26 @@ def test_a_failed_open_releases_the_store(tmp_path, monkeypatch):
         Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
     monkeypatch.undo()
     Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed).close()
+
+
+def test_lag_counts_rows_the_index_hasnt_applied_and_how_old_the_oldest_is(engine):
+    assert engine.lag() == Lag(0, None)
+    o = engine.store.owner("a")
+    t = time.time()
+    engine.put(o, "file", "x", "first text")
+    assert engine.lag().rows == 1  # one 'index' row
+    engine.put(o, "file", "x", "replaced text")
+    assert engine.lag().rows == 3  # plus 'unindex' the old chunk and 'index' the new one
+    assert 29 <= engine.lag(now=t + 30).oldest_seconds <= 31  # whole-second timestamps
+    engine.checkpoint()
+    assert engine.lag() == Lag(0, None)
+
+
+def test_lag_is_zero_after_reopening_because_recovery_catches_up(tmp_path):
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    e.put(e.store.owner("a"), "file", "x", "never checkpointed")
+    assert e.lag().rows == 1
+    e.close()
+    e = Engine.open(tmp_path / "m.sqlite", tmp_path / "m.index", MODEL, embed)
+    assert e.lag() == Lag(0, None)
+    e.close()

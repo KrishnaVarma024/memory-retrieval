@@ -57,8 +57,8 @@ the same transaction appends an outbox row saying what the vector index must
 do. The outbox is the vector index's to-do list, committed atomically with the
 data it describes ([the transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html)).
 
-The index file records one number: the id of the last outbox row it includes.
-Recovery replays every row after that. A crash after some rows were applied in
+The index file records the id of the last outbox row it includes (and that
+row's nonce; see below). Recovery replays every row after that. A crash after some rows were applied in
 memory but before the file was saved means those rows are applied again, so
 applying must be idempotent: "index" adds only chunks not already present (an
 exact index would otherwise hold a vector twice and return duplicates), and
@@ -75,6 +75,12 @@ made safe on the read side, not closed:
   cosine is computed from the vector stored with it in SQLite, so its fused
   score is exactly what it will be once the index catches up. It can be missed
   only when BM25 doesn't find it either.
+
+`Engine.lag()` puts a number on the gap: how many outbox rows the in-memory
+index hasn't applied, and how long ago the oldest of them was written. Alert on
+the age, not the count. A big ingest makes the count large, and that's fine; an
+oldest row minutes old means nothing is applying, and then a new chunk with no
+keyword overlap stays invisible, the one thing the read side can't cover.
 
 ### Chunk ids are never reused
 
@@ -452,7 +458,7 @@ bit-identical candidates against Phase 3 on 1,271 test queries; BM25 compared
 with Phase 1's to the last bit after inserts, replaces and deletes; a deleted
 marker's bytes and a forgotten vector's bytes searched for in the files, each
 with a control; the restore-then-diverge scenario replayed with SQLite's backup
-API. 277 tests.
+API. 280 tests.
 
 **What would we change?** Packed posting lists, for search speed. A background
 checkpoint for the write-ahead log, with backpressure. Per-owner statistics and

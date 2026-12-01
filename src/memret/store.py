@@ -53,6 +53,7 @@ Decisions worth knowing (docs/design/05-storage.md has the alternatives):
 from __future__ import annotations
 
 import hashlib
+import calendar
 import json
 import secrets
 import sqlite3
@@ -207,8 +208,11 @@ def cache_key(fingerprint: str, text: str) -> str:
     return hashlib.sha256(fingerprint.encode("utf-8") + b"\x00" + text.encode("utf-8")).hexdigest()
 
 
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC, whole seconds
+
+
 def _now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return time.strftime(TIME_FORMAT, time.gmtime())
 
 
 @dataclass(frozen=True)
@@ -663,6 +667,15 @@ class Store:
         """The highest outbox id ever issued (AUTOINCREMENT remembers it even if rows are deleted)."""
         row = self.con.execute("SELECT seq FROM sqlite_sequence WHERE name = 'outbox'").fetchone()
         return row[0] if row else 0
+
+    def outbox_written_at(self, outbox_id: int) -> float | None:
+        """When outbox row `outbox_id` was written, in seconds since the epoch (whole seconds); None if it's gone.
+
+        created_at is UTC, so it is read with calendar.timegm: time.mktime
+        would read it as local time and be off by the time zone (5 h 30 min in India).
+        """
+        row = self.con.execute("SELECT created_at FROM outbox WHERE id = ?", (outbox_id,)).fetchone()
+        return None if row is None else float(calendar.timegm(time.strptime(row[0], TIME_FORMAT)))
 
     def outbox_after(self, after_id: int, limit: int = 10_000) -> list[OutboxRow]:
         rows = self.con.execute("SELECT id, op, payload, nonce FROM outbox WHERE id > ? ORDER BY id LIMIT ?",

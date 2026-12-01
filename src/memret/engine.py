@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +65,13 @@ def word_chunker(max_words: int, overlap: int) -> Chunker:
 
 class StoreInUse(Exception):
     """Another engine (in this process or another) has this store open."""
+
+
+@dataclass(frozen=True)
+class Lag:
+    """How far search's vector index is behind the database (Engine.lag)."""
+    rows: int                      # outbox rows the in-memory index hasn't applied yet
+    oldest_seconds: float | None   # how long ago the oldest of them was written; None when rows == 0
 
 
 @dataclass(frozen=True)
@@ -146,6 +154,26 @@ class Engine:
     def checkpoint(self) -> int:
         """Bring the vector index up to date, save it, prune the outbox. Returns how many outbox rows were applied."""
         return checkpoint(self.store, self.index, self.index_path)
+
+    def lag(self, now: float | None = None) -> Lag:
+        """How far search's vector index is behind SQLite: the number to graph and alert on.
+
+        Measured against the index in memory (`applied`, what search uses), not
+        the saved file. Search stays correct while it lags (see candidates),
+        but a new chunk with no keyword overlap is invisible until the worker
+        catches up, so a stalled worker shows up here first. Alert on the age,
+        not the count: a big ingest makes `rows` large and that's fine; an
+        oldest row minutes old means nothing is applying. Ages have one-second
+        resolution. `now` is for tests: seconds since the epoch.
+        """
+        rows = self.store.last_outbox_id() - self.index.applied
+        if rows == 0:
+            return Lag(0, None)
+        # Never pruned: rows are pruned only up to the saved file, which is never ahead of memory.
+        written = self.store.outbox_written_at(self.index.applied + 1)
+        if written is None:
+            raise RuntimeError(f"outbox row {self.index.applied + 1} is missing; the index can't catch up")
+        return Lag(rows, (time.time() if now is None else now) - written)
 
     # ----- search ---------------------------------------------------------------------------------
 
