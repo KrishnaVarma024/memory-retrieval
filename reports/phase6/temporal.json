@@ -1,0 +1,128 @@
+{
+ "passed": 58,
+ "checks": 58,
+ "scenarios": [
+  {
+   "scenario": "moving city",
+   "checks": 5,
+   "passed": 5,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "restating is not repeating",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "changing back",
+   "checks": 4,
+   "passed": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "late news about the past",
+   "checks": 4,
+   "passed": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "future plans",
+   "checks": 4,
+   "passed": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "a correction",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "two reports about the same day",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "correcting a plan, then forgetting the mistake",
+   "checks": 5,
+   "passed": 5,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "moving the same day",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "an earlier start, learned later",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "forgetting the change",
+   "checks": 4,
+   "passed": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "forgetting a standalone fact",
+   "checks": 4,
+   "passed": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "evidence from two turns",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "two deadlines",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "nothing to remember",
+   "checks": 2,
+   "passed": 2,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "the assistant's words aren't the user's facts",
+   "checks": 2,
+   "passed": 2,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "before we knew anything",
+   "checks": 3,
+   "passed": 3,
+   "failed": [],
+   "verify_problems": []
+  }
+ ],
+ "verify_problems": 0,
+ "machine": "Linux-6.18.44-fc-v1045-x86_64-with-glibc2.39, 2 CPUs",
+ "seconds": 1.2
+}

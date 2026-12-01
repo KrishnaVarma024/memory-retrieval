@@ -1,0 +1,113 @@
+{
+ "report": "longmemeval-bm25-dense-hybrid-sample10.json",
+ "comparisons": [
+  {
+   "a": "bm25",
+   "b": "dense",
+   "metric": "session_any@5",
+   "questions": 60,
+   "b_better": 4,
+   "b_worse": 0,
+   "sign_test_p": 0.125
+  },
+  {
+   "a": "bm25",
+   "b": "dense",
+   "metric": "session_all@10",
+   "questions": 60,
+   "b_better": 3,
+   "b_worse": 0,
+   "sign_test_p": 0.25
+  },
+  {
+   "a": "bm25",
+   "b": "dense",
+   "metric": "session_ndcg@10",
+   "questions": 60,
+   "b_better": 15,
+   "b_worse": 6,
+   "sign_test_p": 0.0783538818359375
+  },
+  {
+   "a": "bm25",
+   "b": "dense",
+   "metric": "turn_any@10",
+   "questions": 60,
+   "b_better": 10,
+   "b_worse": 3,
+   "sign_test_p": 0.09228515625
+  },
+  {
+   "a": "bm25",
+   "b": "hybrid",
+   "metric": "session_any@5",
+   "questions": 60,
+   "b_better": 4,
+   "b_worse": 0,
+   "sign_test_p": 0.125
+  },
+  {
+   "a": "bm25",
+   "b": "hybrid",
+   "metric": "session_all@10",
+   "questions": 60,
+   "b_better": 3,
+   "b_worse": 0,
+   "sign_test_p": 0.25
+  },
+  {
+   "a": "bm25",
+   "b": "hybrid",
+   "metric": "session_ndcg@10",
+   "questions": 60,
+   "b_better": 16,
+   "b_worse": 3,
+   "sign_test_p": 0.004425048828125
+  },
+  {
+   "a": "bm25",
+   "b": "hybrid",
+   "metric": "turn_any@10",
+   "questions": 60,
+   "b_better": 10,
+   "b_worse": 0,
+   "sign_test_p": 0.001953125
+  },
+  {
+   "a": "dense",
+   "b": "hybrid",
+   "metric": "session_any@5",
+   "questions": 60,
+   "b_better": 0,
+   "b_worse": 0,
+   "sign_test_p": 1.0
+  },
+  {
+   "a": "dense",
+   "b": "hybrid",
+   "metric": "session_all@10",
+   "questions": 60,
+   "b_better": 0,
+   "b_worse": 0,
+   "sign_test_p": 1.0
+  },
+  {
+   "a": "dense",
+   "b": "hybrid",
+   "metric": "session_ndcg@10",
+   "questions": 60,
+   "b_better": 6,
+   "b_worse": 4,
+   "sign_test_p": 0.75390625
+  },
+  {
+   "a": "dense",
+   "b": "hybrid",
+   "metric": "turn_any@10",
+   "questions": 60,
+   "b_better": 3,
+   "b_worse": 0,
+   "sign_test_p": 0.25
+  }
+ ]
+}
