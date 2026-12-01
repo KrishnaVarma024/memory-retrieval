@@ -195,12 +195,15 @@ def test_a_failed_open_releases_the_store(tmp_path, monkeypatch):
 def test_lag_counts_rows_the_index_hasnt_applied_and_how_old_the_oldest_is(engine):
     assert engine.lag() == Lag(0, None)
     o = engine.store.owner("a")
-    t = time.time()
+    before = time.time()
     engine.put(o, "file", "x", "first text")
+    after = time.time()
     assert engine.lag().rows == 1  # one 'index' row
     engine.put(o, "file", "x", "replaced text")
     assert engine.lag().rows == 3  # plus 'unindex' the old chunk and 'index' the new one
-    assert 29 <= engine.lag(now=t + 30).oldest_seconds <= 31  # whole-second timestamps
+    # The oldest row was written between `before` and `after`, stamped in whole seconds (rounded down).
+    # Bounds from the clock, not a guess at how long a put takes: a busy machine made a +-1 s guess flaky.
+    assert 30 <= engine.lag(now=after + 30).oldest_seconds <= after + 30 - int(before)
     engine.checkpoint()
     assert engine.lag() == Lag(0, None)
 
