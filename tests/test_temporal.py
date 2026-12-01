@@ -11,7 +11,7 @@ def test_the_temporal_suite_passes_completely_with_the_written_facts():
     failed = [(c.scenario, c.check, c.got) for r in runs for c in r.checks if not c.passed]
     assert failed == []
     assert [p for r in runs for p in r.problems] == []  # derived memories equal a fresh derivation at the end
-    assert sum(len(r.checks) for r in runs) == 55 and len(runs) == 16
+    assert sum(len(r.checks) for r in runs) == 58 and len(runs) == 17
 
 
 def test_every_scenario_says_something_and_checks_something():

@@ -100,6 +100,22 @@
       ]
     },
     {
+      "name": "two reports about the same day",
+      "about": "Two dated statements about the same instant: the one heard later wins, from that day on, whether or not it says it corrects the first.",
+      "steps": [
+        {"at": "2026-01-05T10:00:00Z", "say": {"session": "a", "text": "I work at Globex.",
+          "facts": [{"text": "Works at Globex", "slot": "employer", "value": "Globex"}]}},
+        {"at": "2026-03-03T10:00:00Z", "say": {"session": "b", "text": "Big news: I started at Acme on 1 March.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-05T10:00:00Z", "say": {"session": "c", "text": "Job update: Acme fell through, it's Initech, same start date, 1 March.",
+          "facts": [{"text": "Works at Initech", "slot": "employer", "value": "Initech", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "employer", "expect": "Initech"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Globex", "2026-01-05T10:00:00Z", "2026-03-01T00:00:00Z"], ["Initech", "2026-03-01T00:00:00Z", null]]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-03-02T00:00:00Z", "known_at": "2026-03-04T00:00:00Z", "expect": "Acme"}}
+      ]
+    },
+    {
       "name": "correcting a plan, then forgetting the mistake",
       "about": "A correction of a future plan keeps the plan's start. Forget the plan and the correction stands on its own, at its own time: as if the plan had never been said.",
       "steps": [
