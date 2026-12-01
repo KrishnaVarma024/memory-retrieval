@@ -42,7 +42,7 @@ from .embed import ModelSpec
 from .hybrid import CandidateSet, FusionConfig, fuse_scored, top_depth
 from .store import NewDocument, PutResult, ForgetResult, Store, StoredChunk
 from .text import DEFAULT, Analyzer
-from .vector_store import Recovery, VectorIndex, checkpoint, dense_candidates, recover
+from .vector_store import Recovery, VectorIndex, catch_up, checkpoint, dense_candidates, recover
 
 Embed = Callable[[list[str]], np.ndarray]
 Chunker = Callable[[str], list[tuple[int, int]]]
@@ -155,6 +155,14 @@ class Engine:
         """Bring the vector index up to date, save it, prune the outbox. Returns how many outbox rows were applied."""
         return checkpoint(self.store, self.index, self.index_path)
 
+    def refresh(self) -> int:
+        """Apply pending outbox rows to the index in memory, without saving: search sees every chunk by vector.
+
+        Cheap next to checkpoint() (no file is written), so a layer that writes
+        and then searches at once (memory.py) can call it every time. Returns rows applied.
+        """
+        return catch_up(self.store, self.index)
+
     def lag(self, now: float | None = None) -> Lag:
         """How far search's vector index is behind SQLite: the number to graph and alert on.
 
@@ -178,14 +186,21 @@ class Engine:
     # ----- search ---------------------------------------------------------------------------------
 
     def candidates(self, query_text: str, query_vector: np.ndarray, depth: int,
-                   owner_id: int | None = None) -> CandidateSet:
-        """Phase 3's candidate set, built from the store: docs are chunk ids, ascending."""
+                   owner_id: int | None = None, allowed: np.ndarray | None = None) -> CandidateSet:
+        """Phase 3's candidate set, built from the store: docs are chunk ids, ascending.
+
+        allowed (sorted chunk ids): rank only these, as both retrievers' own
+        filter, not after the fact, so each still returns its `depth` best.
+        """
         b_ids, b_scores = self.store.bm25_arrays(self.analyzer(query_text), self.k1, self.b)
         if owner_id is not None and len(b_ids):
             mine = np.isin(b_ids, np.fromiter(self.store.live(b_ids.tolist(), owner_id), dtype=np.int64))
             b_ids, b_scores = b_ids[mine], b_scores[mine]
+        if allowed is not None and len(b_ids):
+            keep = np.isin(b_ids, allowed)
+            b_ids, b_scores = b_ids[keep], b_scores[keep]
         b_top = b_ids[top_depth(b_scores, depth, positive_only=True)] if len(b_ids) else b_ids
-        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id)
+        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id, allowed)
 
         docs = np.union1d(b_top, d_top).astype(np.int64)
         ranks = np.full((2, len(docs)), np.inf)
@@ -209,8 +224,8 @@ class Engine:
         return CandidateSet(docs, scores, ranks, depth)
 
     def search(self, query_text: str, query_vector: np.ndarray, config: FusionConfig, k: int = 10,
-               owner_id: int | None = None) -> list[Hit]:
-        ids, fused = fuse_scored(self.candidates(query_text, query_vector, config.depth, owner_id), config, k)
+               owner_id: int | None = None, allowed: np.ndarray | None = None) -> list[Hit]:
+        ids, fused = fuse_scored(self.candidates(query_text, query_vector, config.depth, owner_id, allowed), config, k)
         stored = self.store.chunks(ids.tolist())
         return [Hit(stored[int(c)], float(s)) for c, s in zip(ids, fused) if int(c) in stored]
 

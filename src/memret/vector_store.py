@@ -298,20 +298,25 @@ def checkpoint(store: Store, index: VectorIndex, path: Path) -> int:
 
 
 def dense_candidates(store: Store, index: VectorIndex, query_vector: np.ndarray, depth: int,
-                     owner_id: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                     owner_id: int | None = None, allowed: np.ndarray | None = None
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The `depth` best live chunks by cosine, and every indexed chunk's score.
 
     A vector whose chunk was deleted but not yet unindexed is skipped here, so
-    it can't take a place in the top `depth` from a live chunk.
+    it can't take a place in the top `depth` from a live chunk. `allowed`
+    (sorted chunk ids) limits the search to those chunks, e.g. the memories
+    valid at some time; only they are ranked, so none of the `depth` places
+    goes to a chunk outside it.
     Returns (chunk ids best first, their scores, the score of every row of the index).
     """
     scores = index.scores(query_vector)[0] if len(index) else np.empty(0, dtype=np.float32)
+    pool = np.arange(len(index)) if allowed is None else np.flatnonzero(np.isin(index.ids, allowed))
     want, picked = depth, np.empty(0, dtype=np.int64)
-    while len(index):
-        rows = top_depth(scores, min(want, len(index)))
+    while len(pool):
+        rows = pool[top_depth(scores[pool], min(want, len(pool)))]
         live = store.live(index.ids[rows].tolist(), owner_id)
         picked = np.array([r for r in rows if int(index.ids[r]) in live], dtype=np.int64)
-        if len(picked) >= depth or len(rows) == len(index):
+        if len(picked) >= depth or len(rows) == len(pool):
             break
         want = 2 * want + (depth - len(picked))  # some were dead or another owner's: look further
     picked = picked[:depth]
