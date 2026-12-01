@@ -1,5 +1,5 @@
 {
-  "about": "Phase 6's gate: scripted conversations where facts change, with the right answer at each date. Each step happens at system time 'at'. A 'say' step stores a turn (said at 'said', default 'at') and extracts it at 'at'; 'facts' is what a perfect extractor finds in it. 'as_of' (valid time) and 'known_at' (record time) default to the step's 'at'. Values are compared after normalise().",
+  "about": "Phase 6's gate: scripted conversations where facts change, with the right answer at each date. Each step happens at system time 'at'. A 'say' step stores a turn (said at 'said', default 'at') and extracts it at 'at'; 'facts' is what a perfect extractor finds in it; a correction names the value it says was wrong in 'corrects'. 'as_of' (valid time) and 'known_at' (record time) default to the step's 'at'. Values are compared after normalise().",
   "scenarios": [
     {
       "name": "moving city",
@@ -88,15 +88,49 @@
     },
     {
       "name": "a correction",
-      "about": "A later statement about the same instant replaces the earlier one: the wrong value was never true.",
+      "about": "'I meant Atlanta, not Austin' voids Austin from when it was said to hold: the wrong value was never true, though we believed it for ten minutes.",
       "steps": [
         {"at": "2026-03-01T09:00:00Z", "say": {"session": "a", "text": "I just moved to Austin.",
           "facts": [{"text": "Lives in Austin", "slot": "home_city", "value": "Austin"}]}},
         {"at": "2026-03-01T09:10:00Z", "say": {"session": "a", "text": "Sorry, typo: I meant Atlanta, not Austin.",
-          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "valid_from": "2026-03-01T09:00:00Z"}]}},
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "corrects": "Austin"}]}},
         {"at": "2026-03-02T00:00:00Z", "check": {"history": "home_city", "expect": [["Atlanta", "2026-03-01T09:00:00Z", null]]}},
         {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T09:05:00Z", "expect": "Atlanta"}},
         {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T09:05:00Z", "known_at": "2026-03-01T09:05:00Z", "expect": "Austin"}}
+      ]
+    },
+    {
+      "name": "correcting a plan, then forgetting the mistake",
+      "about": "A correction of a future plan keeps the plan's start. Forget the plan and the correction stands on its own, at its own time: as if the plan had never been said.",
+      "steps": [
+        {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I'm an engineer at Acme.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"}]}},
+        {"at": "2026-02-10T10:00:00Z", "say": {"session": "b", "text": "I accepted an offer from Stripe! I start on 1 June.",
+          "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "2026-06-01"}]}},
+        {"at": "2026-02-10T10:02:00Z", "say": {"session": "b", "text": "Wait, sorry, not Stripe: the offer is from Square.",
+          "facts": [{"text": "Works at Square", "slot": "employer", "value": "Square", "corrects": "Stripe"}]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Acme", "2026-01-03T10:00:00Z", "2026-06-01T00:00:00Z"], ["Square", "2026-06-01T00:00:00Z", null]]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "expect": "Acme"}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-06-02T00:00:00Z", "expect": "Square"}},
+        {"at": "2026-03-05T00:00:00Z", "forget": {"session": "b", "position": 0}},
+        {"at": "2026-03-06T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Acme", "2026-01-03T10:00:00Z", "2026-02-10T10:02:00Z"], ["Square", "2026-02-10T10:02:00Z", null]]}},
+        {"at": "2026-03-06T00:00:00Z", "check": {"slot": "employer", "expect": "Square"}}
+      ]
+    },
+    {
+      "name": "moving the same day",
+      "about": "Extractors give days, not times: 'today' means from this message, not from midnight, or the evening's move would sort before the morning's Boston.",
+      "steps": [
+        {"at": "2026-03-01T09:00:00Z", "say": {"session": "a", "text": "I'm in Boston for now.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-03-01T18:00:00Z", "say": {"session": "b", "text": "Moved to Atlanta today!",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "expect": "Atlanta"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T12:00:00Z", "expect": "Boston"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"history": "home_city", "expect": [
+          ["Boston", "2026-03-01T09:00:00Z", "2026-03-01T18:00:00Z"], ["Atlanta", "2026-03-01T18:00:00Z", null]]}}
       ]
     },
     {

@@ -5,7 +5,7 @@ import urllib.error
 import pytest
 
 from memret.extract import (ClaudeExtractor, ExtractionFailed, ExtractionStopped, Fact, ScriptedExtractor, Turn,
-                            iso_time, make_fact, normalise, parse_facts)
+                            iso_time, make_fact, normalise, parse_facts, same_day)
 
 TURN = Turn("s1", 3, "user", "I moved to Atlanta last week.", "2026-03-10T09:00:00Z")
 
@@ -69,6 +69,23 @@ def test_a_bad_fact_inside_a_good_reply_is_repaired_not_fatal():
     assert [(f.slot, f.value, f.valid_from) for f in facts] == [
         ("home_city", "atlanta", None), ("", "grew up in ohio", None), ("employer", "stripe", None)]
     assert len(notes) == 3
+
+
+def test_a_correction_names_the_wrong_value_and_needs_a_slot():
+    facts = parse_facts('{"facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta",'
+                        ' "corrects": "Austin."}, {"text": "Likes blues", "corrects": "jazz"}]}')
+    assert [(f.slot, f.value, f.corrects) for f in facts] == [("home_city", "atlanta", "austin"),
+                                                              ("", "likes blues", None)]
+
+
+@pytest.mark.parametrize("valid_from, kept", [
+    ("2026-03-10", None),  # today, as a day: from the message (09:00), not midnight
+    ("2026-03-10T07:30:00Z", "2026-03-10T07:30:00Z"),  # a time was given: keep it
+    ("2026-03-09", "2026-03-09T00:00:00Z"),  # another day: keep it
+    ("2026-03-11", "2026-03-11T00:00:00Z"),  # tomorrow: keep it
+])
+def test_a_day_without_a_time_on_the_turns_own_day_means_from_the_turn(valid_from, kept):
+    assert same_day(make_fact("Lives in Atlanta", "home_city", "Atlanta", valid_from), TURN).valid_from == kept
 
 
 @pytest.mark.parametrize("text", ["no json here", '{"fact": []}', '["a list"]'])

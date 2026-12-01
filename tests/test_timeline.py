@@ -28,9 +28,44 @@ def test_placement_is_by_valid_time_not_by_arrival():
     assert [(p.value, p.start, p.end) for p in periods(late)] == [("boston", JAN, FEB), ("atlanta", FEB, None)]
 
 
-def test_a_later_statement_about_the_same_instant_is_a_correction():
+def test_a_later_statement_about_the_same_instant_wins():
     corrected = [a(1, "austin", MAR, recorded_at=MAR), a(2, "atlanta", MAR, recorded_at=APR)]
     assert [(p.value, p.start) for p in periods(corrected)] == [("atlanta", MAR)]
+
+
+def fix(id, value, wrong, recorded_at):
+    """'I meant <value>, not <wrong>', said at recorded_at (so valid from then unless it finds <wrong>)."""
+    return Assertion(id, value, recorded_at, recorded_at, wrong)
+
+
+def test_a_correction_voids_the_wrong_value_from_its_start():
+    p = periods([a(1, "boston", JAN), a(2, "austin", MAR), fix(3, "atlanta", "austin", APR)])
+    assert [(x.value, x.start, x.end) for x in p] == [("boston", JAN, MAR), ("atlanta", MAR, None)]
+    assert p[1].evidence == (3,)
+
+
+def test_a_correction_voids_restatements_of_the_wrong_value_too():
+    p = periods([a(1, "boston", JAN), a(2, "austin", MAR), a(3, "austin", APR), fix(4, "atlanta", "austin", MAY)])
+    assert [(x.value, x.start, x.end) for x in p] == [("boston", JAN, MAR), ("atlanta", MAR, None)]
+
+
+def test_a_correction_of_a_future_plan_keeps_the_plans_start():
+    plan = [a(1, "acme", JAN), a(2, "stripe", JUN, recorded_at=FEB), fix(3, "square", "stripe", MAR)]
+    assert [(x.value, x.start, x.end) for x in periods(plan)] == [("acme", JAN, JUN), ("square", JUN, None)]
+
+
+def test_a_correction_with_nothing_to_correct_stands_at_its_own_time():
+    """Also what forgetting the corrected turn leaves: as if the wrong value was never said."""
+    for lone in ([a(1, "boston", JAN), fix(2, "atlanta", "austin", MAR)], [fix(2, "atlanta", "austin", MAR)]):
+        assert [(x.value, x.start) for x in periods(lone)][-1] == ("atlanta", MAR)
+    assert [(x.value, x.start) for x in periods([a(1, "boston", JAN), fix(2, "atlanta", "austin", MAR)])] == [
+        ("boston", JAN), ("atlanta", MAR)]
+
+
+def test_a_correction_was_believed_wrong_until_it_arrived():
+    rows = beliefs([a(1, "boston", JAN), a(2, "austin", MAR), fix(3, "atlanta", "austin", APR)])
+    assert value_at(rows, as_of=MAR, known_at=MAR) == "austin"  # what we believed in March
+    assert value_at(rows, as_of=MAR, known_at=MAY) == "atlanta"  # what we know now about March
 
 
 def test_an_earlier_dated_restatement_moves_the_start_back():

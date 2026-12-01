@@ -202,7 +202,8 @@ CREATE TABLE assertions (
   value       TEXT NOT NULL,              -- normalised: equal values say the same thing
   text        TEXT NOT NULL,              -- the fact as extracted: what search shows
   valid_from  TEXT NOT NULL,              -- valid time
-  recorded_at TEXT NOT NULL               -- record time
+  recorded_at TEXT NOT NULL,              -- record time
+  corrects    TEXT                        -- a correction: the value it says was wrong (timeline rule 0); else NULL
 );
 CREATE INDEX assertions_turn ON assertions(turn_id);
 CREATE INDEX assertions_key ON assertions(owner_id, slot, value);

@@ -35,7 +35,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Mapping, Protocol, Sequence
 
 SLOTS = (
@@ -70,6 +70,7 @@ class Fact:
     slot: str = ""  # '' for a standalone fact
     value: str = ""  # normalised; for a standalone fact, its normalised text
     valid_from: str | None = None  # None: from when the turn was said
+    corrects: str | None = None  # "I meant Atlanta, not Austin": the normalised wrong value (timeline rule 0)
 
 
 class Extractor(Protocol):
@@ -93,8 +94,12 @@ def iso_time(value: str) -> str:
     return f"{y}-{mo}-{d}T{h or '00'}:{mi or '00'}:{s or '00'}Z"
 
 
-def make_fact(text: str, slot: str | None = None, value: str | None = None, valid_from: str | None = None) -> Fact:
-    """A validated Fact: a known slot, a value when there is a slot, a parseable date. ValueError otherwise."""
+def make_fact(text: str, slot: str | None = None, value: str | None = None, valid_from: str | None = None,
+              corrects: str | None = None) -> Fact:
+    """A validated Fact: a known slot, a value when there is a slot, a parseable date. ValueError otherwise.
+
+    `corrects`, the value a correction says was wrong, needs a slot; a standalone fact drops it.
+    """
     text = re.sub(r"\s+", " ", text or "").strip()
     if not text or len(text) > 300:
         raise ValueError(f"a fact's text must be 1 to 300 characters, got {len(text)}")
@@ -108,7 +113,8 @@ def make_fact(text: str, slot: str | None = None, value: str | None = None, vali
             raise ValueError(f"slot {slot!r} needs a value")
     else:
         value = normalise(text)
-    return Fact(text, slot, value, iso_time(valid_from) if valid_from else None)
+    wrong = normalise(corrects) if slot and corrects else ""
+    return Fact(text, slot, value, iso_time(valid_from) if valid_from else None, wrong or None)
 
 
 class ScriptedExtractor:
@@ -130,15 +136,18 @@ class ScriptedExtractor:
 
 SYSTEM_PROMPT = """You extract durable facts about the user from one chat message, for a long-term memory.
 
-Return only a JSON object: {"facts": [{"text": ..., "slot": ..., "value": ..., "valid_from": ...}, ...]}.
+Return only a JSON object: {"facts": [{"text": ..., "slot": ..., "value": ..., "valid_from": ..., "corrects": ...}, ...]}.
 
 - text: one short sentence about the user, in the third person without a name ("Lives in Atlanta").
 - slot: when the fact is the current value of an attribute that has one value at a time and can change,
   one of: SLOTS. Add ":qualifier" when the user has several of that kind, e.g. "deadline:thesis".
   Reuse a slot from KNOWN_SLOTS when it is the same attribute. Otherwise null.
 - value: for a slot, the value alone, short and canonical ("Atlanta", "Stripe", "2026-12-05"). Otherwise null.
-- valid_from: when the fact became or becomes true, as YYYY-MM-DD, only if the message says so
-  ("since January", "from next Monday"); resolve relative dates against NOW. Otherwise null.
+- valid_from: when the fact became or becomes true, as YYYY-MM-DD, only if the message names a day other than
+  today ("since January", "from next Monday"); resolve relative dates against NOW. Otherwise null.
+- corrects: only when the user fixes a slot value they said earlier that was wrong ("sorry, I meant Atlanta,
+  not Austin"): the wrong value, as it was given then ("Austin"). Not when something changed ("I moved to
+  Atlanta"). Otherwise null.
 
 Only facts the user states or confirms about themselves: not questions, hypotheticals, small talk, or facts
 about the world. Most messages contain none; then return {"facts": []}."""
@@ -214,6 +223,21 @@ class ClaudeExtractor:
         raise ExtractionFailed(f"gave up after {self.retries + 1} attempts: {error}")
 
 
+def same_day(fact: Fact, turn: Turn) -> Fact:
+    """A day without a time (midnight) on the day the turn was said means "from this message".
+
+    Extractors give days, not times. "I moved to Atlanta today", said at 18:00,
+    would otherwise start at 00:00 and sort *before* "I'm in Boston" said at
+    09:00 the same day, leaving Boston current. The message's own time is the
+    earliest the fact is known to hold. Memory applies this to every fact.
+    """
+    said = iso_time(turn.occurred_at)
+    if fact.valid_from and fact.valid_from[:10] == said[:10] and fact.valid_from.endswith("T00:00:00Z") \
+            and fact.valid_from < said:
+        return replace(fact, valid_from=None)
+    return fact
+
+
 def _api_error(err: urllib.error.HTTPError) -> str:
     """The API's own explanation of an error (its type and message), so a rejected run says why.
 
@@ -260,11 +284,12 @@ def parse_facts(text: str, problems: list[str] | None = None) -> list[Fact]:
             notes.append(f"dropped a non-object: {item!r:.60}")
             continue
         body, slot, value, since = (str(item.get(k) or "") for k in ("text", "slot", "value", "valid_from"))
+        corrects = str(item.get("corrects") or "") or None
         first_error = None
         # Most faithful first: as given; without the date; without the slot; without both.
         for args in ((slot, value, since), (slot, value, ""), ("", "", since), ("", "", "")):
             try:
-                facts.append(make_fact(body, args[0] or None, args[1] or None, args[2] or None))
+                facts.append(make_fact(body, args[0] or None, args[1] or None, args[2] or None, corrects))
                 break
             except ValueError as err:
                 first_error = first_error or err

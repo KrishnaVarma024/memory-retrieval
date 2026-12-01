@@ -40,7 +40,8 @@ def turns_of(scenario: dict) -> list[tuple[Turn, list[Fact]]]:
             position = next_position.get(s["session"], 0)
             next_position[s["session"]] = position + 1
             turn = Turn(s["session"], position, s.get("role", "user"), s["text"], iso_time(s.get("said", step["at"])))
-            out.append((turn, [make_fact(f["text"], f.get("slot"), f.get("value"), f.get("valid_from")) for f in s["facts"]]))
+            out.append((turn, [make_fact(f["text"], f.get("slot"), f.get("value"), f.get("valid_from"), f.get("corrects"))
+                                for f in s["facts"]]))
     return out
 
 

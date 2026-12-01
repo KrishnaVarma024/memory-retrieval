@@ -19,10 +19,15 @@ it was recorded. Everything else is derived:
 
 Rules, in the order they apply:
 
+0. A correction ("sorry, I meant Atlanta, not Austin") names the value it
+   says was wrong. It voids the latest statement of that value still standing,
+   with the period it belongs to, and takes that period's start: Austin was
+   never true. Corrections are resolved in record order from the assertions
+   alone, so forgetting the corrected turn re-derives correctly too: with no
+   Austin to void, the correction stands at its own time.
 1. Assertions are placed by valid time, not by arrival. A late message about
    the past is inserted into the past.
-2. Two assertions about the same instant: the one recorded later wins. That is
-   a correction ("sorry, I meant Austin").
+2. Two assertions about the same instant: the one recorded later wins.
 3. Consecutive equal values merge. Saying the same thing twice is one period,
    with two pieces of evidence, not two memories. This is deduplication.
 4. A period ends where the next one starts. Nothing ends on its own.
@@ -38,7 +43,7 @@ correctly as text.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Iterable, Sequence
 
@@ -51,6 +56,7 @@ class Assertion:
     value: str  # normalised: two assertions with equal values say the same thing
     valid_from: str  # when it became true in the world
     recorded_at: str  # when the system learned it
+    corrects: str | None = None  # a correction: the (normalised) value it says was wrong (rule 0)
 
 
 @dataclass(frozen=True)
@@ -83,8 +89,34 @@ class Belief:
                 and self.valid_from <= as_of and (self.valid_to is None or as_of < self.valid_to))
 
 
+def standing(assertions: Iterable[Assertion]) -> list[Assertion]:
+    """Rule 0: apply corrections in record order; what's left is what rules 1 to 4 see.
+
+    A correction finds the latest standing statement of the value it names,
+    voids the period that statement belongs to (it and any restatements in the
+    same run), and takes the period's start: "I meant Atlanta, not Austin" says
+    the whole Austin claim was wrong, from when it was said to hold. If no
+    standing statement has that value, the correction stands as it is.
+    """
+    out: list[Assertion] = []
+    for a in sorted(assertions, key=lambda a: (a.recorded_at, a.id)):
+        wrong = next((x for x in reversed(out) if x.value == a.corrects), None) if a.corrects else None
+        if wrong is not None:
+            run = next((p for p in _periods(out) if wrong.id in p.evidence),
+                       Period(wrong.value, wrong.valid_from, None, (wrong.id,)))
+            out = [x for x in out if x.id not in run.evidence]
+            a = replace(a, valid_from=run.start)
+        out.append(a)
+    return out
+
+
 def periods(assertions: Iterable[Assertion]) -> list[Period]:
-    """The slot's timeline from these assertions (rules 1 to 4 in the module docstring)."""
+    """The slot's timeline from these assertions (rules 0 to 4 in the module docstring)."""
+    return _periods(standing(assertions))
+
+
+def _periods(assertions: Iterable[Assertion]) -> list[Period]:
+    """Rules 1 to 4, on assertions whose corrections are already resolved."""
     segments: list[list] = []  # [value, start, evidence ids]
     for a in sorted(assertions, key=lambda a: (a.valid_from, a.recorded_at, a.id)):
         if segments and segments[-1][1] == a.valid_from and segments[-1][0] != a.value:

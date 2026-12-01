@@ -45,7 +45,7 @@ import numpy as np
 
 from . import crashpoints
 from .engine import Chunker, Engine, whole
-from .extract import ExtractionFailed, Extractor, Fact, Turn, iso_time
+from .extract import ExtractionFailed, Extractor, Fact, Turn, iso_time, same_day
 from .hybrid import SHIPPED, FusionConfig
 from .store import NewDocument
 from .timeline import Assertion, Belief, beliefs as derive_beliefs
@@ -215,6 +215,7 @@ class Memory:
         return retry
 
     def _apply(self, owner_id: int, turn_id: int, turn: Turn, facts: Sequence[Fact]) -> None:
+        facts = [same_day(f, turn) for f in facts]
         keys = {self._key(f.slot, f.value) for f in facts}
         vectors = self._vectors([f.text for f in facts] + self._first_texts(owner_id, keys))
         recorded = self.clock()
@@ -222,9 +223,10 @@ class Memory:
             if self.con.execute("SELECT 1 FROM extraction_queue WHERE turn_id = ?", (turn_id,)).fetchone() is None:
                 return  # forgotten while we were extracting
             for f in facts:
-                self.con.execute("INSERT INTO assertions(owner_id, turn_id, slot, value, text, valid_from, recorded_at) "
-                                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                 (owner_id, turn_id, f.slot, f.value, f.text, f.valid_from or turn.occurred_at, recorded))
+                self.con.execute("INSERT INTO assertions(owner_id, turn_id, slot, value, text, valid_from, recorded_at, corrects) "
+                                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (owner_id, turn_id, f.slot, f.value, f.text, f.valid_from or turn.occurred_at, recorded,
+                                  f.corrects))
             for key in sorted(keys, key=str):
                 self._rebuild(owner_id, key, vectors)
             self.con.execute("DELETE FROM extraction_queue WHERE turn_id = ?", (turn_id,))
@@ -278,7 +280,7 @@ class Memory:
 
     def _assertions(self, owner_id: int, key: Key, without_turn: int | None = None) -> list[tuple]:
         slot, value = key
-        sql = "SELECT id, value, text, valid_from, recorded_at FROM assertions WHERE owner_id = ? AND slot = ?"
+        sql = "SELECT id, value, text, valid_from, recorded_at, corrects FROM assertions WHERE owner_id = ? AND slot = ?"
         args: list = [owner_id, slot]
         if value is not None:
             sql, args = sql + " AND value = ?", args + [value]
@@ -291,7 +293,7 @@ class Memory:
         out = []
         for key in keys:
             seen = set()
-            for _, value, text, _, _ in self._assertions(owner_id, key, without_turn):
+            for _, value, text, *_ in self._assertions(owner_id, key, without_turn):
                 if value not in seen:
                     seen.add(value)
                     out.append(text)
@@ -314,10 +316,10 @@ class Memory:
         slot, only = key
         rows = self._assertions(owner_id, key)
         first: dict[str, str] = {}
-        for _, value, text, _, _ in rows:
+        for _, value, text, *_ in rows:
             first.setdefault(value, text)
         by_value: dict[str, list[Belief]] = defaultdict(list)
-        for b in derive_beliefs([Assertion(i, v, vf, ra) for i, v, _, vf, ra in rows]):
+        for b in derive_beliefs([Assertion(i, v, vf, ra, c) for i, v, _, vf, ra, c in rows]):
             by_value[b.value].append(b)
         sql = "SELECT id, value FROM memories WHERE owner_id = ? AND slot = ?" + (" AND value = ?" if only is not None else "")
         existing = dict((v, i) for i, v in self.con.execute(sql, [owner_id, slot] + ([only] if only is not None else [])))
@@ -439,10 +441,10 @@ class Memory:
         for owner_id, slot, only in sorted(keys, key=str):
             rows = self._assertions(owner_id, (slot, only))
             want: dict[str, list] = defaultdict(list)
-            for b in derive_beliefs([Assertion(i, v, vf, ra) for i, v, _, vf, ra in rows]):
+            for b in derive_beliefs([Assertion(i, v, vf, ra, c) for i, v, _, vf, ra, c in rows]):
                 want[b.value].append((b.valid_from, b.valid_to, b.recorded_from, b.recorded_to))
             texts: dict[str, str] = {}
-            for _, value, text, _, _ in rows:
+            for _, value, text, *_ in rows:
                 texts.setdefault(value, text)
             sql = ("SELECT m.id, m.value, c.text FROM memories m LEFT JOIN chunks c ON c.document_id = m.document_id "
                    "WHERE m.owner_id = ? AND m.slot = ?" + (" AND m.value = ?" if only is not None else ""))
