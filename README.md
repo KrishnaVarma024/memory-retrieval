@@ -5,15 +5,67 @@ keyword search, vector search, rank fusion, reranking, a crash-safe store, and
 memories that stay correct as facts change. Every result in this README comes
 from a command in the repository.
 
-**Status: Phase 5 of 7.** An evaluation harness and BM25 written from scratch
+**Status: Phase 6 of 7.** An evaluation harness and BM25 written from scratch
 (Phase 1); dense retrieval with an embedding model, a content-addressed
 embedding cache, a chunker, exact vector search and HNSW (Phase 2); hybrid
 retrieval that fuses the two, with its worst losses read by hand (Phase 3);
 cross-encoder reranking under a latency budget, measured on the machine that
-serves (Phase 4); and a crash-safe SQLite store with deletes, killed 1,000
-times without losing or resurrecting anything (Phase 5). Each is checked
-against a published reference or the previous phase's numbers before anything
+serves (Phase 4); a crash-safe SQLite store with deletes, killed 1,000 times
+without losing or resurrecting anything (Phase 5); and agent memory: facts
+extracted from chat turns, kept once, superseded without being deleted, and
+answerable as of any time (Phase 6). Each is checked against a published
+reference, the previous phase's numbers, or its own test suite before anything
 is built on top.
+
+## Phase 6 results
+
+Chat turns go into the store as searchable documents and are queued for fact
+extraction. A fact that fills a slot ("lives in Atlanta": `home_city`)
+supersedes the slot's old value without deleting it; a fact said twice is one
+memory with two pieces of evidence. Every memory is derived from an immutable
+log of what was said and when it was heard, so the memory can answer for any
+moment, as known at any moment, and forgetting a turn is exact.
+
+**The gate: our temporal suite, 17 scripted conversations with 58 checks of
+what is true now, what was true then, and what we believed then. Passed: 58 of
+58, and every memory equals a fresh derivation at the end of each.**
+
+| Check | Result |
+| --- | --- |
+| Temporal suite (written facts, no model) | 58 of 58 checks, 17 scenarios; 0 memories differ from a fresh derivation |
+| The suite with each timeline rule broken | Every rule's absence fails at least one scenario |
+| Process killed inside remember, extract, forget and erase | 15 points, store consistent and the final answers exact after each |
+| LongMemEval_S, BM25 over chat turns, 470 questions | A right session in the top 5 for 0.953, all right sessions in the top 10 for 0.909 |
+| LongMemEval_S, 60-question sample, BM25 / dense / hybrid | A right session in the top 5: 0.933 / 1.000 / 1.000; a right turn in the top 10: 0.800 / 0.917 / 0.967. Hybrid finds a right turn for 10 more questions than BM25 and none fewer (sign test p = 0.002); against dense, no difference this sample can see |
+| Extraction with Claude on the suite | Built and tested against a fake API; the real run needs a key (below) |
+
+1. **Nothing is edited, everything is derived.** Extraction writes assertions:
+   slot, value, when it became true, when we heard it. Memories and their
+   validity are a pure function of those, recomputed in the same transaction.
+   That makes late news ("I moved back in February", said in April), "what did
+   we believe in March" and forgetting all the same operation: derive again.
+2. **Two clocks.** Valid time (when it was true) and record time (when we
+   knew). "Where did they live on 15 February?" has one answer today and
+   another as we'd have answered on 1 March, and both are kept.
+3. **A superseded fact can't be recalled.** `recall` searches only the
+   memories that hold at the time asked, inside both retrievers, so Boston
+   can't come back after the move however well it matches.
+4. **The real extractor found a bug the written facts hid.** The suite's
+   correction used an exact timestamp no model can produce. Given only a day,
+   "sorry, I meant Atlanta" started at midnight, before the wrong value, and
+   left it current. Corrections now name the value they correct, and a
+   date-only fact on the turn's own day starts at the turn.
+5. **Finding the session is mostly solved at this size; preferences aren't.**
+   BM25 finds a right session in the top five for every knowledge-update
+   question and 63% of preference questions. Supersession improves the
+   answer, not this retrieval number, and measuring the answer needs about
+   90,000 extraction calls and a judge: not done.
+
+Suite: [reports/phase6/temporal.md](reports/phase6/temporal.md); LongMemEval:
+[reports/phase6/longmemeval-bm25-all.md](reports/phase6/longmemeval-bm25-all.md),
+[the sample](reports/phase6/longmemeval-bm25-dense-hybrid-sample10.md) and
+[question by question](reports/phase6/longmemeval-bm25-dense-hybrid-sample10-paired.md).
+Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
 
 ## Phase 5 results
 
@@ -260,7 +312,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 280 tests, a few seconds, no network
+uv run pytest -q                              # 357 tests, under a minute, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -280,6 +332,11 @@ uv run python -m memret.evaluate_rerank --held-out arguana  # Phase 4, held out:
 uv run python -m memret.fts5_check --dataset all      # Phase 5: FTS5 against our BM25; under a minute
 uv run python -m memret.evaluate_store                # the store against Phase 3, and its costs; a few minutes
 uv run python -m memret.crash --kills 1000            # the crash gate: about 15 minutes, resumable
+
+uv run python -m memret.evaluate_memory --part temporal      # Phase 6's gate: the temporal suite, seconds
+uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25   # downloads 277 MB once; under a minute
+uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25,dense,hybrid --per-type 10   # embeds; half an hour on 2 CPUs
+ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction   # Claude on the suite, at most 200 calls
 ```
 
 Data is fetched from the BeIR datasets on the Hugging Face Hub at pinned
@@ -445,6 +502,34 @@ erase:   forget ─ index catches up and is saved ─ outbox pruned ─ WAL fold
   points let a test die exactly between writing and committing, between
   writing and renaming the index file, inside recovery, and so on.
 
+## How Phase 6 works
+
+```
+remember:  BEGIN ─ chat document (searchable now), turn, extraction_queue row ─ COMMIT
+extract:   due turns ─ model, no transaction open ─ BEGIN ─ assertions, derive affected slots, dequeue ─ COMMIT
+           (failure: back off 60 s × 2^n, give up after 5 attempts, the turn still searchable)
+forget:    BEGIN ─ the turn's assertions out, derive again, turn and its document out ─ COMMIT
+read:      belief rows where recorded_from ≤ known_at < recorded_to and valid_from ≤ as_of < valid_to
+recall:    memories that hold then ─ hybrid search restricted to their chunks ─ top k
+```
+
+- **Timeline** (`timeline.py`): from one slot's assertions, its periods and
+  every belief about them. Five rules: a correction voids what it names; place
+  by valid time; same instant, later heard wins; equal neighbours merge; a
+  period ends where the next starts.
+- **Extraction** (`extract.py`): a fact is a sentence, plus a slot from a fixed
+  list of 20 and a value when it is a changing attribute. Claude through the
+  Messages API, standard library only: temperature 0, retries with jitter on
+  429 and 5xx, a hard call budget, a parser that repairs one bad fact instead of
+  failing the turn, and a stop with the API's own message when a request is
+  rejected.
+- **Memory** (`memory.py`): one memory per (owner, slot, value), a document in
+  the store. Extraction runs through its own queue, the outbox pattern again.
+  `verify()` derives everything again and compares.
+- **Measurements** (`temporal.py`, `longmemeval.py`, `evaluate_memory.py`): the
+  suite; LongMemEval_S at a pinned commit, each question searched over its own
+  history with Phase 1 to 3's searchers.
+
 ## Design decisions
 
 | Decision | Why | Alternative considered |
@@ -476,6 +561,13 @@ erase:   forget ─ index catches up and is saved ─ outbox pruned ─ WAL fold
 | The index file records the nonce of its last outbox row, not just its id | A restored database reuses ids for different work; only the nonce tells "behind" from "another history" | Trust the id |
 | Erasure as an option, not the default | It rewrites the whole index file; bulk deletes shouldn't pay that per document | Erase on every forget |
 | Kill the process 1,000 times and recount everything after each | Crash bugs live in rare interleavings that unit tests don't reach | Reason about it and test the happy path |
+| Assertions never change; memories are derived from them | Late news, "what did we believe then" and exact forgetting all need the history, which in-place edits destroy | Phase 0's `memories` rows with `valid_to` and `superseded_by`, edited as news arrives |
+| Valid time and record time, both queryable | An agent must explain what it believed when it acted, not only what is true now | Valid time only |
+| Slots from a fixed vocabulary | Supersession only works if the same attribute always has the same name | Let the model name slots freely |
+| Always store the turn; extract facts after, through a queue | A failed or slow model loses nothing, and the turn is searchable at once | Store facts only, or extract inside the write |
+| Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
+| A correction names the value it corrects, resolved at derivation | A model gives days, not times, so "same instant" can't express a correction; resolving late keeps forgetting exact | Copy the wrong statement's timestamp at write time |
+| Measure retrieval on LongMemEval, not answers | Answers need ~90,000 extraction calls, an answering model and a judge | End-to-end QA |
 
 ## Repository layout
 
@@ -510,12 +602,19 @@ src/memret/
     crash.py       command: kill a writer 1,000 times, recover, check nothing was lost or came back
     fts5_check.py  command: SQLite's FTS5 against our BM25
     evaluate_store.py   command: the store against Phase 3 on three datasets, and what it costs
-tests/             280 tests
+    timeline.py    valid and record time: periods and beliefs derived from assertions
+    extract.py     facts from a chat turn: slot vocabulary, scripted and Claude extractors
+    memory.py      remember, extract through a queue, supersede, forget, recall as of a time
+    temporal.py    the temporal suite's runner (temporal_suite.json holds the scenarios)
+    longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
+    evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
+tests/             357 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
 reports/phase4/    results written by the Phase 4 commands
 reports/phase5/    results written by the Phase 5 commands
+reports/phase6/    results written by the Phase 6 commands
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
 ```
@@ -545,6 +644,11 @@ docs/pr/           pull request descriptions
   larger reranker would. Its development queries are a sample of 200 per dataset, and the best settings
   differ by less than the noise there.
 - The budget is a p95 target, not a hard deadline: 3% of test queries ran over it.
+- Phase 6's extraction is measured on our own suite only, and its run with a real model is pending.
+  Supersession's effect on answers (not retrieval) is not measured.
+- Standalone facts ("likes jazz") are deduplicated only on equal normalised text and are never
+  superseded; only slots change. The slot vocabulary is fixed and English.
+- LongMemEval is retrieval only, on the S version (about 50 sessions per question).
 
 ## Roadmap
 
@@ -555,5 +659,5 @@ docs/pr/           pull request descriptions
 | 3 | Rank fusion of keyword and vector results, failure analysis | Done |
 | 4 | Cross-encoder reranking under a latency budget | Done |
 | 5 | SQLite store, transactional outbox, deletes, crash tests | Done |
-| 6 | Agent memory: fact extraction, deduplication, facts that change over time | Next |
-| 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | |
+| 6 | Agent memory: fact extraction, deduplication, facts that change over time | Done |
+| 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | Next |
