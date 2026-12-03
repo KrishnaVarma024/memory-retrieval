@@ -37,7 +37,7 @@ what is true now, what was true then, and what we believed then. Passed: 58 of
 | Process killed inside remember, extract, forget and erase | 15 points, store consistent and the final answers exact after each |
 | LongMemEval_S, BM25 over chat turns, 470 questions | A right session in the top 5 for 0.953, all right sessions in the top 10 for 0.909 |
 | LongMemEval_S, 60-question sample, BM25 / dense / hybrid | A right session in the top 5: 0.933 / 1.000 / 1.000; a right turn in the top 10: 0.800 / 0.917 / 0.967. Hybrid finds a right turn for 10 more questions than BM25 and none fewer (sign test p = 0.002); against dense, no difference this sample can see |
-| Extraction with Claude on the suite | Built and tested against a fake API; the real run needs a key (below) |
+| The suite with claude-haiku-5-5 extracting the facts | 57 of 58 checks; the miss is "named" for "called". 95.2% of written facts found, 93.0% of extracted facts were written; 43 calls |
 
 1. **Nothing is edited, everything is derived.** Extraction writes assertions:
    slot, value, when it became true, when we heard it. Memories and their
@@ -54,7 +54,10 @@ what is true now, what was true then, and what we believed then. Passed: 58 of
    correction used an exact timestamp no model can produce. Given only a day,
    "sorry, I meant Atlanta" started at midnight, before the wrong value, and
    left it current. Corrections now name the value they correct, and a
-   date-only fact on the turn's own day starts at the turn.
+   date-only fact on the turn's own day starts at the turn. With Claude
+   extracting, both corrections in the suite were marked as corrections, and
+   an update that only sounds like one ("Acme fell through, it's Initech")
+   wasn't.
 5. **Finding the session is mostly solved at this size; preferences aren't.**
    BM25 finds a right session in the top five for every knowledge-update
    question and 63% of preference questions. Supersession improves the
@@ -64,7 +67,8 @@ what is true now, what was true then, and what we believed then. Passed: 58 of
 Suite: [reports/phase6/temporal.md](reports/phase6/temporal.md); LongMemEval:
 [reports/phase6/longmemeval-bm25-all.md](reports/phase6/longmemeval-bm25-all.md),
 [the sample](reports/phase6/longmemeval-bm25-dense-hybrid-sample10.md) and
-[question by question](reports/phase6/longmemeval-bm25-dense-hybrid-sample10-paired.md).
+[question by question](reports/phase6/longmemeval-bm25-dense-hybrid-sample10-paired.md);
+extraction: [reports/phase6/extraction.md](reports/phase6/extraction.md).
 Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
 
 ## Phase 5 results
@@ -643,8 +647,9 @@ docs/pr/           pull request descriptions
   larger reranker would. Its development queries are a sample of 200 per dataset, and the best settings
   differ by less than the noise there.
 - The budget is a p95 target, not a hard deadline: 3% of test queries ran over it.
-- Phase 6's extraction is measured on our own suite only, and its run with a real model is pending.
-  Supersession's effect on answers (not retrieval) is not measured.
+- Phase 6's extraction with a real model is measured on our own suite only: 43 messages, one run.
+  Slot values are the model's words, so a restatement worded differently would supersede a fact with
+  itself. Supersession's effect on answers (not retrieval) is not measured.
 - Standalone facts ("likes jazz") are deduplicated only on equal normalised text and are never
   superseded; only slots change. The slot vocabulary is fixed and English.
 - LongMemEval is retrieval only, on the S version (about 50 sessions per question).

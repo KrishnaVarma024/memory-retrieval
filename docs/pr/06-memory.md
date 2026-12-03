@@ -12,10 +12,10 @@ Phase 0's gate is met: the temporal suite passes 58 of 58 checks over 17
 scenarios, with every memory equal to a fresh derivation. LongMemEval_S
 retrieval is reported: BM25 over turns finds a right session in the top 5 for
 95.3% of 470 questions; on a 60-question sample, dense and hybrid find one
-for all 60, and hybrid beats BM25 question by question. Extraction with
-Claude is built and tested against a fake
-API; the run with a real key happens on the owner's machine and its report
-lands in a follow-up commit.
+for all 60, and hybrid beats BM25 question by question. With
+claude-haiku-5-5 extracting the facts instead of the written ones, the suite
+passes 57 of 58 (the miss is the same fact in other words) and finds 95% of
+the written facts.
 
 ## Why
 
@@ -50,9 +50,9 @@ all leave the memory as if things had been said right the first time.
 | LongMemEval_S, BM25, all 470 questions | Top-5 session 0.953, top-10 0.979, all sessions in top 10 0.909, session nDCG@10 0.889, top-10 turn 0.857 |
 | LongMemEval_S, 60-question sample (10 per type) | Top-5 session: BM25 0.933, dense 1.000, hybrid 1.000. Top-10 turn: 0.800, 0.917, 0.967 |
 | The same sample, question by question | Hybrid over BM25: nDCG@10 better on 16, worse on 3 (sign test p = 0.004); turn in top 10 better on 10, worse on 0 (p = 0.002). Hybrid over dense: 6 against 4 (p = 0.75) |
-| Extraction with Claude | Pending: needs `ANTHROPIC_API_KEY`, run locally |
+| The suite with claude-haiku-5-5 extracting | 57 of 58 checks exactly, 58 of 58 allowing a slot value in other words; recall 95.2% (40 of 42 facts), precision 93.0% (40 of 43); 43 calls, 46 s |
 
-Reports: `reports/phase6/temporal.md`, `reports/phase6/longmemeval-bm25-all.md`,
+Reports: `reports/phase6/temporal.md`, `reports/phase6/extraction.md`, `reports/phase6/longmemeval-bm25-all.md`,
 `reports/phase6/longmemeval-bm25-dense-hybrid-sample10.md` and its `-paired.md`.
 
 Building the real extractor found a bug the written facts hid: the suite's
@@ -62,6 +62,13 @@ Atlanta" would start at midnight, before the mistake, and leave the mistake
 current. Corrections now name the value they correct (timeline rule 0), and a
 date-only fact on the turn's own day starts at the turn. Both have scenarios
 that fail without them.
+
+The first runs with a real key found two more, both mine: the extractor sent
+`temperature`, which claude-haiku-5-5 rejects (the fake API in the tests
+accepted it), and the extraction report lost each turn's facts to a key clash
+with its counts. Both fixed, with tests. In the final run the model marked both
+corrections as corrections, and didn't mark an update that only sounds like
+one ("Acme fell through, it's Initech, same start date").
 
 ## Decisions a reviewer may question
 
@@ -114,8 +121,9 @@ ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction 
 
 ## Limitations
 
-- The real-model extraction run is pending; until then extraction quality is
-  unmeasured.
+- Extraction with a real model is measured on 43 messages of our own suite,
+  one run. Slot values are the model's words, so a restatement worded
+  differently would supersede a fact with itself.
 - Standalone facts are never superseded and only exactly deduplicated.
 - A correction must name the wrong value as it was said; a correction of a
   date isn't recognised as one.

@@ -19,9 +19,9 @@ The short answer: the suite passes 58 of 58 checks over 17 scenarios, and
 every memory equals a fresh derivation at the end of each. On LongMemEval_S,
 BM25 over chat turns finds a right session in the top five for 95.3% of the
 470 questions; on a sample of 60, dense and hybrid find one in the top five
-for all 60, and hybrid ranks turns reliably better than BM25. Fact
-extraction with Claude is built and tested against a fake API; its run with a
-real key is the one number this note doesn't have yet.
+for all 60, and hybrid ranks turns reliably better than BM25. With
+claude-haiku-5-5 extracting the facts instead of the written ones, the suite
+passes 57 of 58, and the one miss is the same fact in other words.
 
 ## What was built
 
@@ -342,27 +342,61 @@ expansion, so they don't line up with these numbers.
 `evaluate_memory --part extraction` runs the same suite with Claude extracting
 the facts instead of the written ones, and compares what it found with what
 was written: recall and precision, strict (same slot and value) and lenient
-(one value contains the other). 35 user turns, so 35 calls plus retries,
+(one value contains the other). 43 user turns, so 43 calls plus retries,
 capped by `--max-calls` (default 200).
 
 It needs an API key, so it runs on the owner's machine with the key in the
 environment, never in the repository or a log. The first real call was
 rejected: claude-haiku-5-5 refuses `temperature` ("deprecated for this
 model"), which the fake API in the tests had happily accepted. The extractor
-now sends none unless asked, so two runs can differ; the report keeps every
-turn's extracted facts. The stop-with-the-API's-message change paid for itself
-on that call.
+now sends none unless asked, so two runs can differ. The stop-with-the-API's-
+message change paid for itself on that call. The next run found a bug in the
+report: it was meant to keep each turn's extracted facts, but the per-turn
+counts, sharing the keys `written` and `extracted`, replaced them. Fixed, with
+a test, and the run repeated.
 
 ```bash
 ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction
 ```
 
-The report, `reports/phase6/extraction.md`, comes from that run and is added
-to the repository after it. Until then, extraction quality is the unmeasured
-part of this phase. What to expect is easy to say in advance: the suite's
-written facts are the bar, and the scenarios most likely to fail are the ones
-where the model must judge rather than read: whether a remark is a durable
-fact, which slot it fills, and whether "sorry, I meant" is a correction.
+Result, claude-haiku-5-5 (`reports/phase6/extraction.md`; 43 calls, 32,673
+input and 3,770 output tokens, 46 s):
+
+| Check | Result |
+| --- | --- |
+| Suite checks | 57 of 58 exactly; 58 of 58 counting a slot value worded differently (half its words shared) |
+| Recall: written facts found | 95.2% (40 of 42), strict and lenient alike |
+| Precision: extracted facts that were written | 93.0% (40 of 43) |
+| Facts the parser had to repair or drop | 0 |
+
+The report lists every message where the model and the written facts differ.
+There are three:
+
+| Message | Written | Extracted | Verdict |
+| --- | --- | --- | --- |
+| I have a golden retriever called Maple. | pet = golden retriever called maple | pet = golden retriever named maple | Same fact, other words. The one failed check |
+| I've started learning the cello. | Is learning the cello | Has recently started learning the cello. | Same fact; 3 of 7 words shared, under the 0.5 threshold, so it scores as a miss and an extra |
+| Stripe wasn't for me, I'm back at Acme now. | employer = acme | employer = acme; No longer works at Stripe. | A real extra: the slot change already says it, and the sentence would sit in memory as its own fact |
+
+So two of the three differences are the scoring, not the extraction. The
+threshold wasn't loosened after seeing them: changing the marking scheme after
+reading the answers would make the number mean nothing.
+
+What the model got right matters more. It marked both corrections (`corrects:
+austin`, `corrects: stripe`) and did *not* mark "Acme fell through, it's
+Initech, same start date", which is an update that rule 2 handles. It dated
+the late news (15 February), the future start (1 June) and the earlier start
+(10 February) correctly, and gave "moved to Atlanta today" no date, as asked.
+
+This is one run over 43 messages: a check that the pipeline works with a real
+model, not a measurement of extraction quality at scale. Without temperature,
+another run can differ by a fact or two.
+
+One risk the run makes concrete: slot values are free text. "Named" and
+"called" are different values, so a restatement in other words would
+supersede a fact with itself. The model is told which slots are known but not
+their values; telling it the values, and asking it to reuse their wording, is
+the obvious fix.
 
 ## Where this departs from Phase 0
 
@@ -405,19 +439,23 @@ dropped.
 every scenario, and shown to fail when each rule is broken. Unit tests for
 every rule of the timeline, the parser's repairs, the retry and stop logic
 against a fake API, and the memory API. 15 crash points. 360 tests in all.
-What we don't know yet: how often a real model extracts the facts the suite
-expects (the extraction run), and whether supersession improves answers.
+With a real model: 57 of 58, and 95% of the written facts found, on 43
+messages. What we don't know: extraction quality at scale, and whether
+supersession improves answers.
 
-**What would we change?** Near-duplicate standalone facts, by embedding
-similarity with a threshold measured on labelled pairs. Contradictions without
+**What would we change?** Give the model the known slot values, so a
+restatement reuses their wording. Near-duplicate standalone facts, by
+embedding similarity with a threshold measured on labelled pairs. Contradictions without
 a slot ("I don't like jazz any more" should end "likes jazz"). Incremental
 derivation. And the end-to-end measurement: extract a sample of LongMemEval
 histories, answer with a model, judge, with and without supersession.
 
 ## Limits
 
-- Extraction is measured on our suite only, not on LongMemEval, and the run
-  with a real model is pending.
+- Extraction with a real model is measured on our suite only: 43 messages,
+  one run.
+- Slot values are the model's words: a restatement worded differently ("named"
+  for "called") would supersede the fact with itself.
 - Standalone facts are deduplicated only when their normalised text is equal,
   and never superseded: only slots change.
 - A correction must name the wrong value as it was said; if the model names it
