@@ -1,135 +1,381 @@
 # memory-retrieval
 
-A retrieval and long-term memory engine for AI agents, built in seven phases:
-keyword search, vector search, rank fusion, reranking, a crash-safe store, and
-memories that stay correct as facts change. Every result in this README comes
-from a command in the repository.
+**A retrieval and long-term memory engine for AI agents, built from first principles.** Keyword and
+vector search, rank fusion, reranking under a latency budget, a crash-safe store, and a memory that
+stays correct as facts change and can say what it believed when. Every number in this README is
+produced by a command in this repository. The first layers reproduce published baselines, the store
+reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
+below it or its own test suite before anything is built on top.
 
-**Status: Phase 6 of 7.** An evaluation harness and BM25 written from scratch
-(Phase 1); dense retrieval with an embedding model, a content-addressed
-embedding cache, a chunker, exact vector search and HNSW (Phase 2); hybrid
-retrieval that fuses the two, with its worst losses read by hand (Phase 3);
-cross-encoder reranking under a latency budget, measured on the machine that
-serves (Phase 4); a crash-safe SQLite store with deletes, killed 1,000 times
-without losing or resurrecting anything (Phase 5); and agent memory: facts
-extracted from chat turns, kept once, superseded without being deleted, and
-answerable as of any time (Phase 6). Each is checked against a published
-reference, the previous phase's numbers, or its own test suite before anything
-is built on top.
+**Status:** six of seven phases done. Next: a service (HTTP API, MCP interface, degraded modes, load tests).
 
-## Phase 6 results
+## Results at a glance
 
-Chat turns go into the store as searchable documents and are queued for fact
-extraction. A fact that fills a slot ("lives in Atlanta": `home_city`)
-supersedes the slot's old value without deleting it; a fact said twice is one
-memory with two pieces of evidence. Every memory is derived from an immutable
-log of what was said and when it was heard, so the memory can answer for any
-moment, as known at any moment, and forgetting a turn is exact.
-
-**The gate: our temporal suite, 17 scripted conversations with 58 checks of
-what is true now, what was true then, and what we believed then. Passed: 58 of
-58, and every memory equals a fresh derivation at the end of each.**
-
-| Check | Result |
-| --- | --- |
-| Temporal suite (written facts, no model) | 58 of 58 checks, 17 scenarios; 0 memories differ from a fresh derivation |
-| The suite with each timeline rule broken | Every rule's absence fails at least one scenario |
-| Process killed inside remember, extract, forget and erase | 15 points, store consistent and the final answers exact after each |
-| LongMemEval_S, BM25 over chat turns, 470 questions | A right session in the top 5 for 0.953, all right sessions in the top 10 for 0.909 |
-| LongMemEval_S, 60-question sample, BM25 / dense / hybrid | A right session in the top 5: 0.933 / 1.000 / 1.000; a right turn in the top 10: 0.800 / 0.917 / 0.967. Hybrid finds a right turn for 10 more questions than BM25 and none fewer (sign test p = 0.002); against dense, no difference this sample can see |
-| The suite with claude-haiku-5-5 extracting the facts | 57 of 58 checks; the miss is "named" for "called". 95.2% of written facts found, 93.0% of extracted facts were written; 43 calls |
-
-1. **Nothing is edited, everything is derived.** Extraction writes assertions:
-   slot, value, when it became true, when we heard it. Memories and their
-   validity are a pure function of those, recomputed in the same transaction.
-   That makes late news ("I moved back in February", said in April), "what did
-   we believe in March" and forgetting all the same operation: derive again.
-2. **Two clocks.** Valid time (when it was true) and record time (when we
-   knew). "Where did they live on 15 February?" has one answer today and
-   another as we'd have answered on 1 March, and both are kept.
-3. **A superseded fact can't be recalled.** `recall` searches only the
-   memories that hold at the time asked, inside both retrievers, so Boston
-   can't come back after the move however well it matches.
-4. **The real extractor found a bug the written facts hid.** The suite's
-   correction used an exact timestamp no model can produce. Given only a day,
-   "sorry, I meant Atlanta" started at midnight, before the wrong value, and
-   left it current. Corrections now name the value they correct, and a
-   date-only fact on the turn's own day starts at the turn. With Claude
-   extracting, both corrections in the suite were marked as corrections, and
-   an update that only sounds like one ("Acme fell through, it's Initech")
-   wasn't.
-5. **Finding the session is mostly solved at this size; preferences aren't.**
-   BM25 finds a right session in the top five for every knowledge-update
-   question and 63% of preference questions. Supersession improves the
-   answer, not this retrieval number, and measuring the answer needs about
-   90,000 extraction calls and a judge: not done.
-
-Suite: [reports/phase6/temporal.md](reports/phase6/temporal.md); LongMemEval:
-[reports/phase6/longmemeval-bm25-all.md](reports/phase6/longmemeval-bm25-all.md),
-[the sample](reports/phase6/longmemeval-bm25-dense-hybrid-sample10.md) and
-[question by question](reports/phase6/longmemeval-bm25-dense-hybrid-sample10-paired.md);
-extraction: [reports/phase6/extraction.md](reports/phase6/extraction.md).
-Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
-
-## Phase 5 results
-
-Documents, chunks, the keyword index and embeddings now live in one SQLite
-file, written one transaction per document. The vector index is derived from
-it through a transactional outbox, and a search never returns a chunk SQLite no
-longer has, even when the index hasn't caught up.
-
-**The gate: a writer killed 1,000 times at random, and 120 times at the twelve
-most dangerous points in the code. Problems found after recovery: 0.** (Re-run
-after the code review's fixes; the first run, before them, was also clean.)
-
-| Kills | Last named point the process passed before dying | Problems after recovery |
+| Layer | Result | Evidence |
 | --- | --- | --- |
-| 1,000 at random moments, 216,043 operations acknowledged in between | inside or just after a put: 504; a forget: 119; an erase between saving the index and truncating the log: 105; the vector index's apply, save and prune: 141; recovery: 73; start-up: 58 | 0 |
-| 120 aimed, 10 at each of 12 points | between writing and committing, just after committing (puts, forgets and outbox prunes); after applying outbox rows; between writing the index file and renaming it; after renaming; after saving; inside recovery | 0 |
+| BM25, written from scratch | Matches Lucene (Anserini's published baseline) within 0.0013 nDCG@10 on SciFact, NFCorpus and FiQA; reproduces SciFact exactly once Lucene's one-byte document lengths are emulated | [phase 1](reports/phase1/bm25.md) |
+| Dense retrieval | The embedding pipeline reproduces bge-small-en-v1.5's published nDCG@10 within 0.0001 on SciFact and FiQA; beats tuned BM25 by +0.154 on FiQA | [phase 2](reports/phase2/dense.md) |
+| Hybrid fusion | Beats both retrievers on all three datasets, six comparisons holding after Holm's correction; matches dense on ArguAna, held out from every choice; costs about 1 ms | [phase 3](reports/phase3/hybrid.md) |
+| Reranking, 250 ms p95 budget | Inside the budget a cross-encoder adds +0.002 to +0.004 nDCG@10, every interval including zero: reported as a negative result. A 150M reranker adds +0.020 on SciFact and +0.021 on FiQA, at eleven times the cost | [phase 4](reports/phase4/rerank.md) |
+| Crash-safe store | A writer killed 1,000 times at random and 120 times at twelve named points: 0 documents lost or resurrected. Rankings equal Phase 3's, score for score, on 1,271 queries | [phase 5](reports/phase5/crash.md) |
+| Bitemporal memory | 58 of 58 checks of what is true now, what was true then and what was believed then; switching off any timeline rule fails a scenario. With claude-haiku-5-5 extracting the facts: 57 of 58 | [phase 6](reports/phase6/temporal.md), [extraction](reports/phase6/extraction.md) |
+| Past-chat search, LongMemEval_S | A right session in the top 5 for 95.3% of 470 questions with BM25 over turns; on a 60-question sample, hybrid finds a right turn for 10 more questions than BM25 and none fewer (p = 0.002) | [phase 6](reports/phase6/longmemeval-bm25-all.md) |
 
-| Dataset | Test queries | Same candidates, scores and ranks as Phase 3 | nDCG@10, store | Phase 3 | Search p50 / p95, store | In memory |
+## Architecture
+
+```mermaid
+flowchart TB
+    agent(["Agent"])
+    subgraph memory_layer["Memory (Phase 6)"]
+        mem["remember / recall / forget<br/>facts with valid time and record time"]
+        llm["Claude extractor<br/>queue, retries, call budget, repair"]
+    end
+    subgraph search_layer["Search (Phases 1-4)"]
+        bm25["BM25 over postings"]
+        dense["Dense: bge-small, exact or HNSW"]
+        fuse["Fusion, then rerank<br/>within a 250 ms p95 budget"]
+    end
+    subgraph store["SQLite store (Phase 5): the only source of truth"]
+        docs[("documents, chunks,<br/>postings, embeddings")]
+        log[("assertions:<br/>append-only log")]
+        beliefs[("memories and belief rows:<br/>derived, verified")]
+        outbox[("outbox")]
+    end
+    vindex[("vector index file:<br/>derived, replayed")]
+
+    agent --> mem
+    agent -->|search| fuse
+    mem -->|turn queued| llm
+    llm -->|facts| log
+    log -->|timeline rules| beliefs
+    mem -->|recall: only what holds| fuse
+    bm25 --> fuse
+    dense --> fuse
+    bm25 --- docs
+    dense --- vindex
+    docs --> outbox
+    outbox -->|idempotent replay| vindex
+```
+
+SQLite holds everything that is true; the vector index and the memories are derived from it and can
+always be rebuilt and checked. Search runs BM25 and dense retrieval over the same chunks, fuses them
+and reranks inside a time budget. Memory stores every chat turn at once, extracts facts through a
+queue, keeps them as an append-only log of assertions, and derives what holds at any time from it.
+
+## Quickstart
+
+```bash
+uv sync --extra dense
+ANTHROPIC_API_KEY=... uv run python examples/quickstart.py
+```
+
+```python
+import shutil
+import tempfile
+from pathlib import Path
+
+from memret.embed import BGE_SMALL, Embedder
+from memret.engine import Engine
+from memret.extract import ClaudeExtractor, Turn
+from memret.memory import Memory
+
+home = Path(tempfile.mkdtemp())
+embedder = Embedder(BGE_SMALL)                       # bge-small-en-v1.5, pinned to one commit
+engine = Engine.open(home / "memory.sqlite", home / "memory.index", BGE_SMALL, embedder.encode)
+now = ["2026-01-10T09:00:00Z"]                       # the clock is injectable; here it replays two months
+memory = Memory(engine, ClaudeExtractor(), clock=lambda: now[0],
+                embed_query=lambda q: embedder.encode([embedder.query_text(q)])[0])
+me = engine.store.owner("demo-user")
+
+memory.remember(me, Turn("s1", 0, "user", "I live in Boston.", now[0]))
+memory.extract_pending()
+now[0] = "2026-03-20T09:00:00Z"
+memory.remember(me, Turn("s2", 0, "user", "Forgot to say: I moved to Atlanta on 1 February.", now[0]))
+memory.extract_pending()
+
+print(memory.current(me, "home_city").value)                                             # atlanta
+print(memory.current(me, "home_city", as_of="2026-01-20").value)                         # boston
+print(memory.current(me, "home_city", as_of="2026-02-15", known_at="2026-03-01").value)  # boston: believed then
+print([h.memory.text for h in memory.recall(me, "Where does the user live?")])          # Atlanta only
+memory.forget_turn(me, "s2", 0)                                                          # as if never said
+print(memory.current(me, "home_city").value)                                             # boston
+engine.close()
+shutil.rmtree(home)
+```
+
+Two messages, two model calls. The memory answers for now, for the past, and for what it believed in
+the past; `recall` can't return the superseded city; forgetting the second message leaves the answers
+it would have given had the message never been sent. This exact code runs in the test suite against
+a fake API ([tests/test_quickstart.py](tests/test_quickstart.py)).
+
+## How it was built
+
+- **Reproduce before improving.** BM25 against Anserini, the embedding pipeline against the model
+  card, the store against Phase 3's in-memory rankings bit for bit. A metric bug or a tokenizer
+  difference found later would have shifted every comparison after it.
+- **Choose on development queries, test once.** Every tuned setting (k1 and b, the fusion weight, the
+  reranker's depth and weight) was picked on development queries and evaluated on test queries once.
+- **A difference is not a result until a paired test says so.** Per-query values, paired bootstrap
+  intervals, randomization tests, Holm's correction across datasets, sign tests on small samples.
+- **Derived state is always rebuilt and compared.** The vector index against SQLite after every crash;
+  memories against a fresh derivation from their assertions after every scenario.
+- **Break it on purpose.** 1,120 process kills; every timeline rule switched off in turn to prove
+  the suite catches it (when one wasn't caught, a scenario was added for it).
+- **Report what didn't pan out.** Reranking inside the budget, SQLite's FTS5 (it couldn't reproduce
+  the rankings), and the effect of supersession on answers, which isn't measured and says so.
+
+## Where to start reading
+
+1. [`src/memret/timeline.py`](src/memret/timeline.py): bitemporal derivation in 161 lines of pure
+   functions. Five rules turn a log of what was said into what was true and what was believed.
+2. [`docs/design/05-storage.md`](docs/design/05-storage.md): the transactional outbox, recovery from
+   any crash point, and the harness that killed the writer 1,120 times to prove them.
+3. [`reports/phase4/rerank.md`](reports/phase4/rerank.md): a negative result, measured properly. Why
+   reranking doesn't pay inside the budget, and the ceiling that shows where the room is.
+4. [`docs/design/06-memory.md`](docs/design/06-memory.md): what one real model call broke that the
+   tests' fake API didn't, and how the suite's own test data was hiding a bug.
+5. [`src/memret/stats.py`](src/memret/stats.py): the paired tests behind every "better" in this file.
+
+## Results by phase
+
+Each phase has a write-up in [`docs/design/`](docs/design/) and its full tables in
+[`reports/`](reports/). Expand a phase for how it works and everything it measured.
+
+<details>
+<summary><strong>Phase 1: Evaluation harness and BM25 from scratch</strong>: matches Lucene within 0.0013 nDCG@10</summary>
+
+#### How it works
+
+```
+BEIR files ──► Analyzer ──► Inverted index ──► BM25 scorer ──► top k ──► metrics per query ──► paired tests
+pinned,        tokenise,     term → (doc, tf)    weights         ties go    nDCG@10, MRR@10,      bootstrap interval,
+SHA-256        lowercase,    in flat arrays      precomputed     to the     R@100, R@1000         randomization p
+checked        33 stopwords, (CSR layout)        per posting     earlier
+               Porter stem                                       document
+```
+
+- **Analyzer** (`text.py`): copies the pipeline Anserini uses, so the comparison
+  above tests BM25 rather than two different tokenizers.
+- **Inverted index** (`bm25.py`): every term's postings sit end to end in two
+  arrays with an offsets array, built by sorting (term, document, frequency)
+  triples. A query touches only its own terms' postings.
+- **BM25** (`bm25.py`): everything except the query term count depends only on
+  the document and the term, so it is computed once per posting at build time.
+  A query is then a few vectorised additions. Changing k1 or b recomputes
+  weights without re-indexing.
+- **Metrics** (`metrics.py`): trec_eval's definitions, one value per query.
+  Queries a system returns nothing for count as zero instead of disappearing.
+- **Statistics** (`stats.py`): a paired bootstrap interval and a paired
+  randomization test, both resampling queries.
+
+#### Results
+
+BM25 (k1 = 0.9, b = 0.4) on the test queries of three [BEIR](https://arxiv.org/abs/2104.08663)
+datasets, against [Anserini](https://github.com/castorini/anserini)'s published
+BM25 "flat" baseline, which runs on Lucene.
+
+| Dataset | Documents | Test queries | nDCG@10, ours | nDCG@10, Anserini | R@100, ours | R@100, Anserini |
 | --- | --- | --- | --- | --- | --- | --- |
-| SciFact | 300 | 300 | 0.741351 | 0.741351 | 2.5 / 4.9 ms | 0.3 / 0.4 ms |
-| NFCorpus | 323 | 323 | 0.371551 | 0.371551 | 0.5 / 1.7 ms | 0.2 / 0.2 ms |
-| FiQA-2018 | 648 | 648 | 0.418359 | 0.418359 | 23.7 / 55.3 ms | 2.7 / 3.4 ms |
+| SciFact | 5,183 | 300 | 0.6776 | 0.6789 | 0.9253 | 0.9253 |
+| NFCorpus | 3,633 | 323 | 0.3205 | 0.3218 | 0.2456 | 0.2457 |
+| FiQA-2018 | 57,600 | 648 | 0.2354 | 0.2361 | 0.5418 | 0.5395 |
 
-1. **Nothing lost, nothing resurrected.** After every kill the store is
-   reopened and everything derived is recounted: the documents must be the
-   acknowledged state (plus, at most, the one operation in flight), no
-   forgotten text may be in a table, either index or a search result, and
-   postings, frequencies, reference counts and the vector index must equal a
-   recount from the chunk text, and the index file on disk must equal the
-   recovered index. The checker is itself tested: four kinds of deliberate
-   damage, each caught.
-2. **Rankings match Phase 3 to the last bit**, not approximately: every
-   candidate's BM25 and cosine score is identical on 1,271 test queries. That
-   took computing BM25 in Phase 1's exact order of floating-point additions,
-   and loading documents in corpus order so ties break the same way.
-3. **FTS5 was measured and rejected.** Phase 0 planned SQLite's FTS5 for keyword
-   search. Its top 10 equals our BM25's for 16 of 300 SciFact queries and 1 of
-   648 FiQA queries: fixed k1 and b, another idf, another tokenizer. Its
-   quality isn't worse; it just can't reproduce Phase 3. The store keeps its
-   own postings table instead.
-4. **The price is search speed.** On FiQA the store is nine times slower than
-   the in-memory searcher, because it reads every posting of every query term
-   as a row. Its 55 ms at p95 no longer leaves room for Phase 4's reranking
-   inside the 250 ms budget on FiQA.
-5. **Durability costs 1.7 ms a commit; the slow tail is the checkpoint.**
-   `synchronous=FULL` takes a one-document put from 0.5–0.7 ms to 2.1–2.5 ms
-   at the median. The p95 of about 20 ms, in every mode, is SQLite's automatic
-   WAL checkpoint running inside whichever commit fills the log; with it off,
-   p95 is under 5 ms.
-6. **Deleted means deleted.** `secure_delete` overwrites a forgotten chunk's
-   bytes, and `forget(checkpoint=True)` empties the write-ahead log; a test
-   searches both files for the bytes and finds nothing (and finds them with
-   `secure_delete` off).
+1. **The from-scratch BM25 matches Lucene to within 0.0013 nDCG@10.** Most of the
+   gap is one storage detail: Lucene keeps each document's length in a single
+   byte, so long documents are scored with a rounded length. Emulating that
+   reproduces SciFact exactly (0.6789) and leaves gaps of 0.0004 and 0.0001 on
+   the others. The rest is tokenisation: our regular-expression tokenizer
+   produces 0.01% to 0.07% fewer terms than Lucene's.
+2. **Stemming matters and stopword removal doesn't.** On development queries,
+   turning off Porter stemming costs 0.020 to 0.030 nDCG@10 on every dataset,
+   with 95% intervals excluding zero. Keeping stopwords changes nothing
+   measurable, because BM25's idf already gives common words almost no weight.
+3. **Tuning k1 and b helps on two of three datasets.** Chosen on development
+   queries and checked once on test: +0.0054 on NFCorpus (p = 0.003), +0.0145 on
+   FiQA (p = 0.003), and +0.0053 on SciFact, within noise (interval −0.0034 to +0.0140).
+4. **It is fast enough to stay out of the way.** Median query latency is about
+   1 ms on FiQA's 57,600 documents, single-threaded, including tokenisation.
 
-Full tables: [reports/phase5/store.md](reports/phase5/store.md); crash tests:
-[reports/phase5/crash.md](reports/phase5/crash.md); FTS5:
-[reports/phase5/fts5.md](reports/phase5/fts5.md).
-Write-up: [docs/design/05-storage.md](docs/design/05-storage.md).
+Full tables: [reports/phase1/bm25.md](reports/phase1/bm25.md) and
+[reports/phase1/tuning.md](reports/phase1/tuning.md). Write-up:
+[docs/design/01-eval-bm25.md](docs/design/01-eval-bm25.md).
 
-## Phase 4 results
+</details>
+<details>
+<summary><strong>Phase 2: Dense retrieval, an embedding cache, exact and HNSW search</strong>: reproduces the model's published scores within 0.0001</summary>
+
+#### How it works
+
+```
+document ──► Chunker ──────────► Embedder ─────────────► Cache ──────────────► Exact or HNSW search ──► best chunk per document
+             whole if it fits    tokenise, BERT encoder,  key = SHA-256 of      dot products of unit     a document scores as
+             in 510 tokens,      [CLS] vector, unit       (model, revision,     vectors; HNSW walks a    its best chunk
+             else windows at     length; queries get      pooling, text);       neighbour graph
+             sentence breaks     an instruction prefix    shards on disk
+```
+
+- **Embedder** (`embed.py`): tokenisation, the encoder, [CLS] pooling and
+  normalisation are each a visible line, not a library call. Batches are sorted
+  by length, which made embedding three times faster by cutting padding.
+- **Cache** (`cache.py`): content-addressed, so the same text under the same
+  model is never embedded twice, whichever command asks. Shards are written to
+  a temporary file and renamed, so a killed run leaves complete shards only.
+- **Chunker** (`chunking.py`): documents that fit stay whole; longer ones split
+  at sentence boundaries with a hard cap of 510 tokens and a 64-token overlap.
+- **Search** (`dense.py`): exact search written in NumPy and checked against
+  FAISS's exact index; HNSW from FAISS. Ties go to the earlier document, as in BM25.
+
+#### Results
+
+[bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (33M parameters,
+384 dimensions), pinned to one commit of its weights, on the same test queries.
+BM25 here uses the k1 and b each dataset got from Phase 1's tuning.
+
+| Dataset | nDCG@10, BM25 | nDCG@10, dense | nDCG@10, published | Dense minus BM25 (95% interval) | R@100, BM25 | R@100, dense |
+| --- | --- | --- | --- | --- | --- | --- |
+| SciFact | 0.6830 | 0.7127 | 0.7127 | +0.030 (−0.001 to +0.061), p = 0.06 | 0.9282 | 0.9417 |
+| NFCorpus | 0.3259 | 0.3438 | 0.3431 | +0.018 (−0.003 to +0.038), p = 0.08 | 0.2461 | 0.3111 |
+| FiQA-2018 | 0.2499 | 0.4035 | 0.4034 | +0.154 (+0.130 to +0.177), p < 0.001 | 0.5489 | 0.6963 |
+
+1. **Our embedding pipeline reproduces the model's published numbers.** nDCG@10
+   is within 0.0001 of the model card on SciFact and FiQA and 0.0007 on NFCorpus,
+   so tokenisation, pooling and normalisation are right before anything is compared.
+2. **Dense beats tuned BM25 clearly on one dataset of three.** On FiQA's forum
+   questions, where wording rarely matches the answer's, it gains 0.154 nDCG@10.
+   On SciFact and NFCorpus the gain is 0.018 to 0.030 and the intervals include
+   zero. Recall@100 improves significantly on NFCorpus (+0.065) and FiQA (+0.147),
+   which matters for Phase 4, where a reranker only sees the first stage's top 100.
+3. **Exact search is fast enough far beyond our data.** Searching 57,638 vectors
+   exactly takes 3.8 ms at the 95th percentile on one thread. Measured up to
+   400,000 vectors (21 ms), it would cross the 50 ms budget at about 950,000.
+4. **HNSW is about 18 times faster, for a small, measurable loss.** At
+   ef_search = 40 it returns 95.6% of the exact top 10 in 0.21 ms (p95), costing
+   0.008 nDCG@10; at ef_search = 640 it matches exact search's nDCG@10.
+5. **Chunking long documents didn't help here**, on development queries of all
+   three datasets (differences of −0.0015 to +0.0027, every interval spanning
+   zero), because 91–96% of these documents fit the model's 512 tokens whole.
+   Whole documents stay the default; the chunker is kept for longer text.
+6. **The cache makes embedding a one-time cost.** Cold, the model embeds about
+   4,200 tokens per second on four CPU cores, so FiQA takes 38 minutes. A cached
+   vector comes back about 26,000 times faster, and switching to chunks reuses
+   83–91% of the vectors a document run already computed.
+
+Full tables: [reports/phase2/dense.md](reports/phase2/dense.md),
+[reports/phase2/ann.md](reports/phase2/ann.md) and
+[reports/phase2/cache.md](reports/phase2/cache.md). Write-up:
+[docs/design/02-dense.md](docs/design/02-dense.md).
+
+</details>
+<details>
+<summary><strong>Phase 3: Hybrid retrieval</strong>: beats both retrievers on all three datasets</summary>
+
+#### How it works
+
+```
+query ─┬─ BM25 scores, every document ─── top 100 ─┐
+       │                                          ├─ union ─► candidates with both scores ─► normalise ─► 0.05·BM25 + 0.95·dense ─► top k
+       └─ dense scores, every document ── top 100 ─┘
+```
+
+- **Candidates** (`hybrid.py`): both searches are exact, so every candidate's
+  BM25 and dense scores are both known, even for a document only one retriever
+  returned. No missing score has to be guessed.
+- **Fusion** (`fusion.py`): reciprocal rank fusion, Σ w / (k + rank), and convex
+  combination of normalised scores. Theoretical min-max divides by the distance
+  from each score's floor (0 for BM25, −1 for cosine).
+- **Choosing the setting** (`evaluate_hybrid.py`): candidates are collected once
+  per query, then all 206 settings are scored on development queries as array
+  operations. Test queries are evaluated once, after the choice.
+- **Checking it travels** (`evaluate_transfer.py`): the chosen setting is named
+  once, as `hybrid.SHIPPED`, and a test fails if it disagrees with the choice in
+  the committed report. It runs unchanged on a dataset held out from every choice.
+
+#### Results
+
+BM25 (tuned per dataset in Phase 1) and dense retrieval (Phase 2) fused into one
+ranking. 206 fusion settings were scored on development queries; one setting
+for all datasets was chosen there and tested once: **convex combination of
+theoretical min-max-normalised scores, dense weight 0.95, top 100 from each
+retriever**.
+
+| Dataset | nDCG@10, BM25 | Dense | RRF, k=60 | Hybrid | Hybrid minus dense (95% interval) | Oracle |
+| --- | --- | --- | --- | --- | --- | --- |
+| SciFact | 0.6830 | 0.7127 | 0.7319 | 0.7414 | +0.029 (+0.010 to +0.048), Holm p = 0.006 | 0.7751 |
+| NFCorpus | 0.3259 | 0.3438 | 0.3643 | 0.3716 | +0.028 (+0.016 to +0.041), Holm p < 0.001 | 0.3909 |
+| FiQA-2018 | 0.2499 | 0.4035 | 0.3696 | 0.4184 | +0.015 (+0.004 to +0.026), Holm p = 0.009 | 0.4365 |
+
+The oracle picks, per query, whichever single retriever did better.
+
+1. **The hybrid beats both retrievers on all three datasets.** All six
+   comparisons against a single retriever hold after Holm's correction for
+   multiple tests. It closes 45–59% of the gap between dense and the oracle.
+2. **On a fourth dataset nobody tuned on, it matches the better retriever.**
+   ArguAna was held out from every choice. There the shipped setting scored
+   0.6063 against dense's 0.6061 (+0.0002, interval −0.005 to +0.006) and beat
+   untuned BM25 by 0.20. Across four datasets the hybrid was never worse than
+   the better single retriever, and better on three.
+3. **How you fuse matters more than whether you fuse.** Adding raw scores
+   reproduces BM25 (0.6844 against 0.6830 on SciFact), because BM25 scores run
+   into the tens while cosines sit near 0.5 to 0.8. Textbook reciprocal rank
+   fusion falls below dense alone on FiQA and on ArguAna, by giving equal votes
+   to a much weaker retriever.
+4. **The settings agree on how much say dense gets.** Each dataset's best
+   setting used a different normalisation and weight. Measured where it
+   matters, among pairs in the fused top 20 that BM25 and dense order
+   differently, every winner sides with dense in 54–60% of the disputes.
+5. **One setting for every dataset is enough.** Tuning per dataset was identical
+   on FiQA, +0.002 (within noise) on NFCorpus and −0.008 on SciFact, so a new
+   user's data, which has no judgements, loses nothing measurable here.
+6. **The hybrid's worst losses come from both directions.** Of 30 read by hand:
+   11 are exact terms only BM25 sees (gene names, study names, verbatim claims),
+   7 are paraphrases only dense bridges, 7 are near-ties, and 5 are unjudged or
+   doubtfully judged documents. No single weight fixes both of the first two;
+   a reranker that reads query and document together might (Phase 4).
+7. **It costs about a millisecond.** On FiQA's 57,638 documents, fusion adds
+   about 1 ms; both retrievers plus fusion take 3 to 5 ms at the 95th
+   percentile across three runs, excluding query embedding.
+
+Full tables: [reports/phase3/hybrid.md](reports/phase3/hybrid.md); the held-out
+dataset: [reports/phase3/transfer_arguana.md](reports/phase3/transfer_arguana.md); the worst
+losses with their documents: [SciFact](reports/phase3/losers_scifact.md),
+[NFCorpus](reports/phase3/losers_nfcorpus.md), [FiQA](reports/phase3/losers_fiqa.md).
+Write-up: [docs/design/03-hybrid.md](docs/design/03-hybrid.md).
+
+</details>
+<details>
+<summary><strong>Phase 4: Reranking under a latency budget</strong>: inside 250 ms p95 it doesn't measurably help, and that's reported</summary>
+
+#### How it works
+
+```
+query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cross-encoder, in batches ─► 0.3·reranker + 0.7·fused ─► top k
+         10 ms    1 to 3 ms                                  [CLS] query [SEP] doc [SEP]   each min-max normalised
+                                                             about 22 ms per pair at 256 tokens
+                                                             before each batch: will it fit the time left?
+```
+
+- **Cross-encoder** (`rerank.py`): one forward pass per (query, document) pair,
+  the pair cut to a token budget, one logit out. Pinned to a commit of its
+  weights, like the embedding model. Scores are cached under (model, revision,
+  length, query, document), with each text's length hashed before it so no two
+  pairs can share a key.
+- **Blending** (`rerank.py`): the reranker's score and the fused score, each
+  min-max normalised over the candidates, mixed by a weight. Weight 0 is the
+  hybrid unchanged; ties keep the fused order.
+- **Time budget** (`rerank.py`): candidates are scored in batches in fused
+  order; before each batch, a cost model (milliseconds per token, fitted at
+  start-up on the serving machine) predicts whether it fits in the time left.
+  If not, only the candidates already scored are reordered, and the result
+  says how many.
+- **Measuring cost** (`bench_rerank.py`): every setting timed end to end on the
+  serving machine, written to `reports/phase4/latency.json`; the evaluation
+  reads it, so the choice can only pick what this machine can afford.
+- **Choosing and testing** (`evaluate_rerank.py`): 132 settings on development
+  queries, the best that fits the budget shipped as `rerank.SHIPPED`; test
+  queries scored once, against the ceiling a perfect reranker of the same
+  candidates would reach.
+
+#### Results
 
 A cross-encoder rereads the hybrid's best candidates, reading query and
 document together. The small reranker, ms-marco-MiniLM-L6-v2 (23M parameters),
@@ -187,128 +433,194 @@ the worst losses: [SciFact](reports/phase4/losers_scifact.md),
 [NFCorpus](reports/phase4/losers_nfcorpus.md), [FiQA](reports/phase4/losers_fiqa.md).
 Write-up: [docs/design/04-rerank.md](docs/design/04-rerank.md).
 
-## Phase 3 results
+</details>
+<details>
+<summary><strong>Phase 5: A crash-safe store</strong>: killed 1,120 times; nothing lost, nothing resurrected</summary>
 
-BM25 (tuned per dataset in Phase 1) and dense retrieval (Phase 2) fused into one
-ranking. 206 fusion settings were scored on development queries; one setting
-for all datasets was chosen there and tested once: **convex combination of
-theoretical min-max-normalised scores, dense weight 0.95, top 100 from each
-retriever**.
+#### How it works
 
-| Dataset | nDCG@10, BM25 | Dense | RRF, k=60 | Hybrid | Hybrid minus dense (95% interval) | Oracle |
+```
+put:     chunk + embed (no lock) ─ BEGIN ─ document, chunks, postings, embeddings, outbox("index") ─ COMMIT
+forget:  BEGIN ─ postings, embeddings (by reference count), chunks, document out; outbox("unindex") ─ COMMIT
+worker:  outbox rows after the index's last one ─ apply in memory ─ save the file atomically ─ prune those rows
+search:  BM25 over postings ─┐
+         cosine over index ──┼─ skip chunks SQLite no longer has ─ union ─ fuse (Phase 3) ─ top k
+open:    lock ─ load index file ─ check its history ─ replay the outbox after it ─ save ─ prune
+         (missing, damaged, foreign, another history, needs pruned rows: rebuild from SQLite)
+erase:   forget ─ index catches up and is saved ─ outbox pruned ─ WAL folded in and truncated (checked)
+```
+
+- **Store** (`store.py`): one SQLite file, the only source of truth. WAL mode,
+  `synchronous=FULL` with `fullfsync`, foreign keys, `secure_delete`. One
+  document per transaction; the same text again changes nothing; a new text
+  replaces the old atomically. Embeddings are content-addressed with reference
+  counts. Chunk and outbox ids are never reused; every outbox row carries a
+  random nonce, and rows the saved index includes are pruned.
+- **Keyword index** (`store.py`): our own postings table with document
+  frequencies and collection statistics kept in the same transaction, scored
+  with Phase 1's formula in Phase 1's order of operations.
+- **Vector index** (`vector_store.py`): exact search in memory, rows in chunk-id
+  order, saved by write-then-rename with a checksum. The file records the last
+  outbox row it includes, by id and nonce; recovery checks that it belongs to
+  this database's history and replays the rest. Replay is idempotent and
+  ordered, and refuses to cross a gap.
+- **Erasure** (`engine.py`): `forget(erase=True)` removes every copy this store
+  controls before returning: the vector from the index file, the outbox row,
+  and old pages from the write-ahead log. One engine per store, enforced by a
+  lock.
+- **Search** (`engine.py`): Phase 3's candidates and fusion over chunk ids. A
+  vector hit whose chunk is gone is skipped before it can take a candidate's
+  place; a chunk newer than the index gets its cosine from SQLite.
+- **Crash tests** (`crashpoints.py`, `crash.py`): a child process works through
+  a seeded sequence of puts, repeats, forgets and checkpoints, acknowledging
+  each; the parent kills it, recovers, and recounts everything. Named crash
+  points let a test die exactly between writing and committing, between
+  writing and renaming the index file, inside recovery, and so on.
+
+#### Results
+
+Documents, chunks, the keyword index and embeddings now live in one SQLite
+file, written one transaction per document. The vector index is derived from
+it through a transactional outbox, and a search never returns a chunk SQLite no
+longer has, even when the index hasn't caught up.
+
+**The gate: a writer killed 1,000 times at random, and 120 times at the twelve
+most dangerous points in the code. Problems found after recovery: 0.** (Re-run
+after the code review's fixes; the first run, before them, was also clean.)
+
+| Kills | Last named point the process passed before dying | Problems after recovery |
+| --- | --- | --- |
+| 1,000 at random moments, 216,043 operations acknowledged in between | inside or just after a put: 504; a forget: 119; an erase between saving the index and truncating the log: 105; the vector index's apply, save and prune: 141; recovery: 73; start-up: 58 | 0 |
+| 120 aimed, 10 at each of 12 points | between writing and committing, just after committing (puts, forgets and outbox prunes); after applying outbox rows; between writing the index file and renaming it; after renaming; after saving; inside recovery | 0 |
+
+| Dataset | Test queries | Same candidates, scores and ranks as Phase 3 | nDCG@10, store | Phase 3 | Search p50 / p95, store | In memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| SciFact | 0.6830 | 0.7127 | 0.7319 | 0.7414 | +0.029 (+0.010 to +0.048), Holm p = 0.006 | 0.7751 |
-| NFCorpus | 0.3259 | 0.3438 | 0.3643 | 0.3716 | +0.028 (+0.016 to +0.041), Holm p < 0.001 | 0.3909 |
-| FiQA-2018 | 0.2499 | 0.4035 | 0.3696 | 0.4184 | +0.015 (+0.004 to +0.026), Holm p = 0.009 | 0.4365 |
+| SciFact | 300 | 300 | 0.741351 | 0.741351 | 2.5 / 4.9 ms | 0.3 / 0.4 ms |
+| NFCorpus | 323 | 323 | 0.371551 | 0.371551 | 0.5 / 1.7 ms | 0.2 / 0.2 ms |
+| FiQA-2018 | 648 | 648 | 0.418359 | 0.418359 | 23.7 / 55.3 ms | 2.7 / 3.4 ms |
 
-The oracle picks, per query, whichever single retriever did better.
+1. **Nothing lost, nothing resurrected.** After every kill the store is
+   reopened and everything derived is recounted: the documents must be the
+   acknowledged state (plus, at most, the one operation in flight), no
+   forgotten text may be in a table, either index or a search result, and
+   postings, frequencies, reference counts and the vector index must equal a
+   recount from the chunk text, and the index file on disk must equal the
+   recovered index. The checker is itself tested: four kinds of deliberate
+   damage, each caught.
+2. **Rankings match Phase 3 to the last bit**, not approximately: every
+   candidate's BM25 and cosine score is identical on 1,271 test queries. That
+   took computing BM25 in Phase 1's exact order of floating-point additions,
+   and loading documents in corpus order so ties break the same way.
+3. **FTS5 was measured and rejected.** Phase 0 planned SQLite's FTS5 for keyword
+   search. Its top 10 equals our BM25's for 16 of 300 SciFact queries and 1 of
+   648 FiQA queries: fixed k1 and b, another idf, another tokenizer. Its
+   quality isn't worse; it just can't reproduce Phase 3. The store keeps its
+   own postings table instead.
+4. **The price is search speed.** On FiQA the store is nine times slower than
+   the in-memory searcher, because it reads every posting of every query term
+   as a row. Its 55 ms at p95 no longer leaves room for Phase 4's reranking
+   inside the 250 ms budget on FiQA.
+5. **Durability costs 1.7 ms a commit; the slow tail is the checkpoint.**
+   `synchronous=FULL` takes a one-document put from 0.5–0.7 ms to 2.1–2.5 ms
+   at the median. The p95 of about 20 ms, in every mode, is SQLite's automatic
+   WAL checkpoint running inside whichever commit fills the log; with it off,
+   p95 is under 5 ms.
+6. **Deleted means deleted.** `secure_delete` overwrites a forgotten chunk's
+   bytes, and `forget(checkpoint=True)` empties the write-ahead log; a test
+   searches both files for the bytes and finds nothing (and finds them with
+   `secure_delete` off).
 
-1. **The hybrid beats both retrievers on all three datasets.** All six
-   comparisons against a single retriever hold after Holm's correction for
-   multiple tests. It closes 45–59% of the gap between dense and the oracle.
-2. **On a fourth dataset nobody tuned on, it matches the better retriever.**
-   ArguAna was held out from every choice. There the shipped setting scored
-   0.6063 against dense's 0.6061 (+0.0002, interval −0.005 to +0.006) and beat
-   untuned BM25 by 0.20. Across four datasets the hybrid was never worse than
-   the better single retriever, and better on three.
-3. **How you fuse matters more than whether you fuse.** Adding raw scores
-   reproduces BM25 (0.6844 against 0.6830 on SciFact), because BM25 scores run
-   into the tens while cosines sit near 0.5 to 0.8. Textbook reciprocal rank
-   fusion falls below dense alone on FiQA and on ArguAna, by giving equal votes
-   to a much weaker retriever.
-4. **The settings agree on how much say dense gets.** Each dataset's best
-   setting used a different normalisation and weight. Measured where it
-   matters, among pairs in the fused top 20 that BM25 and dense order
-   differently, every winner sides with dense in 54–60% of the disputes.
-5. **One setting for every dataset is enough.** Tuning per dataset was identical
-   on FiQA, +0.002 (within noise) on NFCorpus and −0.008 on SciFact, so a new
-   user's data, which has no judgements, loses nothing measurable here.
-6. **The hybrid's worst losses come from both directions.** Of 30 read by hand:
-   11 are exact terms only BM25 sees (gene names, study names, verbatim claims),
-   7 are paraphrases only dense bridges, 7 are near-ties, and 5 are unjudged or
-   doubtfully judged documents. No single weight fixes both of the first two;
-   a reranker that reads query and document together might (Phase 4).
-7. **It costs about a millisecond.** On FiQA's 57,638 documents, fusion adds
-   about 1 ms; both retrievers plus fusion take 3 to 5 ms at the 95th
-   percentile across three runs, excluding query embedding.
+Full tables: [reports/phase5/store.md](reports/phase5/store.md); crash tests:
+[reports/phase5/crash.md](reports/phase5/crash.md); FTS5:
+[reports/phase5/fts5.md](reports/phase5/fts5.md).
+Write-up: [docs/design/05-storage.md](docs/design/05-storage.md).
 
-Full tables: [reports/phase3/hybrid.md](reports/phase3/hybrid.md); the held-out
-dataset: [reports/phase3/transfer_arguana.md](reports/phase3/transfer_arguana.md); the worst
-losses with their documents: [SciFact](reports/phase3/losers_scifact.md),
-[NFCorpus](reports/phase3/losers_nfcorpus.md), [FiQA](reports/phase3/losers_fiqa.md).
-Write-up: [docs/design/03-hybrid.md](docs/design/03-hybrid.md).
+</details>
+<details>
+<summary><strong>Phase 6: Agent memory that stays correct as facts change</strong>: 58 of 58 on the temporal suite; 57 of 58 with Claude extracting</summary>
 
-## Phase 2 results
+#### How it works
 
-[bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (33M parameters,
-384 dimensions), pinned to one commit of its weights, on the same test queries.
-BM25 here uses the k1 and b each dataset got from Phase 1's tuning.
+```
+remember:  BEGIN ─ chat document (searchable now), turn, extraction_queue row ─ COMMIT
+extract:   due turns ─ model, no transaction open ─ BEGIN ─ assertions, derive affected slots, dequeue ─ COMMIT
+           (failure: back off 60 s × 2^n, give up after 5 attempts, the turn still searchable)
+forget:    BEGIN ─ the turn's assertions out, derive again, turn and its document out ─ COMMIT
+read:      belief rows where recorded_from ≤ known_at < recorded_to and valid_from ≤ as_of < valid_to
+recall:    memories that hold then ─ hybrid search restricted to their chunks ─ top k
+```
 
-| Dataset | nDCG@10, BM25 | nDCG@10, dense | nDCG@10, published | Dense minus BM25 (95% interval) | R@100, BM25 | R@100, dense |
-| --- | --- | --- | --- | --- | --- | --- |
-| SciFact | 0.6830 | 0.7127 | 0.7127 | +0.030 (−0.001 to +0.061), p = 0.06 | 0.9282 | 0.9417 |
-| NFCorpus | 0.3259 | 0.3438 | 0.3431 | +0.018 (−0.003 to +0.038), p = 0.08 | 0.2461 | 0.3111 |
-| FiQA-2018 | 0.2499 | 0.4035 | 0.4034 | +0.154 (+0.130 to +0.177), p < 0.001 | 0.5489 | 0.6963 |
+- **Timeline** (`timeline.py`): from one slot's assertions, its periods and
+  every belief about them. Five rules: a correction voids what it names; place
+  by valid time; same instant, later heard wins; equal neighbours merge; a
+  period ends where the next starts.
+- **Extraction** (`extract.py`): a fact is a sentence, plus a slot from a fixed
+  list of 20 and a value when it is a changing attribute. Claude through the
+  Messages API, standard library only: retries with jitter on 429 and 5xx, a
+  hard call budget, a parser that repairs one bad fact instead of failing the
+  turn, and a stop with the API's own message when a request is rejected.
+- **Memory** (`memory.py`): one memory per (owner, slot, value), a document in
+  the store. Extraction runs through its own queue, the outbox pattern again.
+  `verify()` derives everything again and compares.
+- **Measurements** (`temporal.py`, `longmemeval.py`, `evaluate_memory.py`): the
+  suite; LongMemEval_S at a pinned commit, each question searched over its own
+  history with Phase 1 to 3's searchers.
 
-1. **Our embedding pipeline reproduces the model's published numbers.** nDCG@10
-   is within 0.0001 of the model card on SciFact and FiQA and 0.0007 on NFCorpus,
-   so tokenisation, pooling and normalisation are right before anything is compared.
-2. **Dense beats tuned BM25 clearly on one dataset of three.** On FiQA's forum
-   questions, where wording rarely matches the answer's, it gains 0.154 nDCG@10.
-   On SciFact and NFCorpus the gain is 0.018 to 0.030 and the intervals include
-   zero. Recall@100 improves significantly on NFCorpus (+0.065) and FiQA (+0.147),
-   which matters for Phase 4, where a reranker only sees the first stage's top 100.
-3. **Exact search is fast enough far beyond our data.** Searching 57,638 vectors
-   exactly takes 3.8 ms at the 95th percentile on one thread. Measured up to
-   400,000 vectors (21 ms), it would cross the 50 ms budget at about 950,000.
-4. **HNSW is about 18 times faster, for a small, measurable loss.** At
-   ef_search = 40 it returns 95.6% of the exact top 10 in 0.21 ms (p95), costing
-   0.008 nDCG@10; at ef_search = 640 it matches exact search's nDCG@10.
-5. **Chunking long documents didn't help here**, on development queries of all
-   three datasets (differences of −0.0015 to +0.0027, every interval spanning
-   zero), because 91–96% of these documents fit the model's 512 tokens whole.
-   Whole documents stay the default; the chunker is kept for longer text.
-6. **The cache makes embedding a one-time cost.** Cold, the model embeds about
-   4,200 tokens per second on four CPU cores, so FiQA takes 38 minutes. A cached
-   vector comes back about 26,000 times faster, and switching to chunks reuses
-   83–91% of the vectors a document run already computed.
+#### Results
 
-Full tables: [reports/phase2/dense.md](reports/phase2/dense.md),
-[reports/phase2/ann.md](reports/phase2/ann.md) and
-[reports/phase2/cache.md](reports/phase2/cache.md). Write-up:
-[docs/design/02-dense.md](docs/design/02-dense.md).
+Chat turns go into the store as searchable documents and are queued for fact
+extraction. A fact that fills a slot ("lives in Atlanta": `home_city`)
+supersedes the slot's old value without deleting it; a fact said twice is one
+memory with two pieces of evidence. Every memory is derived from an immutable
+log of what was said and when it was heard, so the memory can answer for any
+moment, as known at any moment, and forgetting a turn is exact.
 
-## Phase 1 results
+**The gate: our temporal suite, 17 scripted conversations with 58 checks of
+what is true now, what was true then, and what we believed then. Passed: 58 of
+58, and every memory equals a fresh derivation at the end of each.**
 
-BM25 (k1 = 0.9, b = 0.4) on the test queries of three [BEIR](https://arxiv.org/abs/2104.08663)
-datasets, against [Anserini](https://github.com/castorini/anserini)'s published
-BM25 "flat" baseline, which runs on Lucene.
+| Check | Result |
+| --- | --- |
+| Temporal suite (written facts, no model) | 58 of 58 checks, 17 scenarios; 0 memories differ from a fresh derivation |
+| The suite with each timeline rule broken | Every rule's absence fails at least one scenario |
+| Process killed inside remember, extract, forget and erase | 15 points, store consistent and the final answers exact after each |
+| LongMemEval_S, BM25 over chat turns, 470 questions | A right session in the top 5 for 0.953, all right sessions in the top 10 for 0.909 |
+| LongMemEval_S, 60-question sample, BM25 / dense / hybrid | A right session in the top 5: 0.933 / 1.000 / 1.000; a right turn in the top 10: 0.800 / 0.917 / 0.967. Hybrid finds a right turn for 10 more questions than BM25 and none fewer (sign test p = 0.002); against dense, no difference this sample can see |
+| The suite with claude-haiku-5-5 extracting the facts | 57 of 58 checks; the miss is "named" for "called". 95.2% of written facts found, 93.0% of extracted facts were written; 43 calls |
 
-| Dataset | Documents | Test queries | nDCG@10, ours | nDCG@10, Anserini | R@100, ours | R@100, Anserini |
-| --- | --- | --- | --- | --- | --- | --- |
-| SciFact | 5,183 | 300 | 0.6776 | 0.6789 | 0.9253 | 0.9253 |
-| NFCorpus | 3,633 | 323 | 0.3205 | 0.3218 | 0.2456 | 0.2457 |
-| FiQA-2018 | 57,600 | 648 | 0.2354 | 0.2361 | 0.5418 | 0.5395 |
+1. **Nothing is edited, everything is derived.** Extraction writes assertions:
+   slot, value, when it became true, when we heard it. Memories and their
+   validity are a pure function of those, recomputed in the same transaction.
+   That makes late news ("I moved back in February", said in April), "what did
+   we believe in March" and forgetting all the same operation: derive again.
+2. **Two clocks.** Valid time (when it was true) and record time (when we
+   knew). "Where did they live on 15 February?" has one answer today and
+   another as we'd have answered on 1 March, and both are kept.
+3. **A superseded fact can't be recalled.** `recall` searches only the
+   memories that hold at the time asked, inside both retrievers, so Boston
+   can't come back after the move however well it matches.
+4. **The real extractor found a bug the written facts hid.** The suite's
+   correction used an exact timestamp no model can produce. Given only a day,
+   "sorry, I meant Atlanta" started at midnight, before the wrong value, and
+   left it current. Corrections now name the value they correct, and a
+   date-only fact on the turn's own day starts at the turn. With Claude
+   extracting, both corrections in the suite were marked as corrections, and
+   an update that only sounds like one ("Acme fell through, it's Initech")
+   wasn't.
+5. **Finding the session is mostly solved at this size; preferences aren't.**
+   BM25 finds a right session in the top five for every knowledge-update
+   question and 63% of preference questions. Supersession improves the
+   answer, not this retrieval number, and measuring the answer needs about
+   90,000 extraction calls and a judge: not done.
 
-1. **The from-scratch BM25 matches Lucene to within 0.0013 nDCG@10.** Most of the
-   gap is one storage detail: Lucene keeps each document's length in a single
-   byte, so long documents are scored with a rounded length. Emulating that
-   reproduces SciFact exactly (0.6789) and leaves gaps of 0.0004 and 0.0001 on
-   the others. The rest is tokenisation: our regular-expression tokenizer
-   produces 0.01% to 0.07% fewer terms than Lucene's.
-2. **Stemming matters and stopword removal doesn't.** On development queries,
-   turning off Porter stemming costs 0.020 to 0.030 nDCG@10 on every dataset,
-   with 95% intervals excluding zero. Keeping stopwords changes nothing
-   measurable, because BM25's idf already gives common words almost no weight.
-3. **Tuning k1 and b helps on two of three datasets.** Chosen on development
-   queries and checked once on test: +0.0054 on NFCorpus (p = 0.003), +0.0145 on
-   FiQA (p = 0.003), and +0.0053 on SciFact, within noise (interval −0.0034 to +0.0140).
-4. **It is fast enough to stay out of the way.** Median query latency is about
-   1 ms on FiQA's 57,600 documents, single-threaded, including tokenisation.
+Suite: [reports/phase6/temporal.md](reports/phase6/temporal.md); LongMemEval:
+[reports/phase6/longmemeval-bm25-all.md](reports/phase6/longmemeval-bm25-all.md),
+[the sample](reports/phase6/longmemeval-bm25-dense-hybrid-sample10.md) and
+[question by question](reports/phase6/longmemeval-bm25-dense-hybrid-sample10-paired.md);
+extraction: [reports/phase6/extraction.md](reports/phase6/extraction.md).
+Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
 
-Full tables: [reports/phase1/bm25.md](reports/phase1/bm25.md) and
-[reports/phase1/tuning.md](reports/phase1/tuning.md). Write-up:
-[docs/design/01-eval-bm25.md](docs/design/01-eval-bm25.md).
+</details>
 
 ## Reproduce
 
@@ -316,7 +628,8 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 360 tests, under a minute, no network
+uv run pytest -q                              # 362 tests, under a minute, no network
+ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -370,170 +683,21 @@ lengths, to share the work between machines. Run `bench_rerank` on the machine
 that will serve queries, with nothing else busy: the setting that can be
 chosen depends on its speed.
 
-## How Phase 1 works
-
-```
-BEIR files ──► Analyzer ──► Inverted index ──► BM25 scorer ──► top k ──► metrics per query ──► paired tests
-pinned,        tokenise,     term → (doc, tf)    weights         ties go    nDCG@10, MRR@10,      bootstrap interval,
-SHA-256        lowercase,    in flat arrays      precomputed     to the     R@100, R@1000         randomization p
-checked        33 stopwords, (CSR layout)        per posting     earlier
-               Porter stem                                       document
-```
-
-- **Analyzer** (`text.py`): copies the pipeline Anserini uses, so the comparison
-  above tests BM25 rather than two different tokenizers.
-- **Inverted index** (`bm25.py`): every term's postings sit end to end in two
-  arrays with an offsets array, built by sorting (term, document, frequency)
-  triples. A query touches only its own terms' postings.
-- **BM25** (`bm25.py`): everything except the query term count depends only on
-  the document and the term, so it is computed once per posting at build time.
-  A query is then a few vectorised additions. Changing k1 or b recomputes
-  weights without re-indexing.
-- **Metrics** (`metrics.py`): trec_eval's definitions, one value per query.
-  Queries a system returns nothing for count as zero instead of disappearing.
-- **Statistics** (`stats.py`): a paired bootstrap interval and a paired
-  randomization test, both resampling queries.
-
-## How Phase 2 works
-
-```
-document ──► Chunker ──────────► Embedder ─────────────► Cache ──────────────► Exact or HNSW search ──► best chunk per document
-             whole if it fits    tokenise, BERT encoder,  key = SHA-256 of      dot products of unit     a document scores as
-             in 510 tokens,      [CLS] vector, unit       (model, revision,     vectors; HNSW walks a    its best chunk
-             else windows at     length; queries get      pooling, text);       neighbour graph
-             sentence breaks     an instruction prefix    shards on disk
-```
-
-- **Embedder** (`embed.py`): tokenisation, the encoder, [CLS] pooling and
-  normalisation are each a visible line, not a library call. Batches are sorted
-  by length, which made embedding three times faster by cutting padding.
-- **Cache** (`cache.py`): content-addressed, so the same text under the same
-  model is never embedded twice, whichever command asks. Shards are written to
-  a temporary file and renamed, so a killed run leaves complete shards only.
-- **Chunker** (`chunking.py`): documents that fit stay whole; longer ones split
-  at sentence boundaries with a hard cap of 510 tokens and a 64-token overlap.
-- **Search** (`dense.py`): exact search written in NumPy and checked against
-  FAISS's exact index; HNSW from FAISS. Ties go to the earlier document, as in BM25.
-
-## How Phase 3 works
-
-```
-query ─┬─ BM25 scores, every document ─── top 100 ─┐
-       │                                          ├─ union ─► candidates with both scores ─► normalise ─► 0.05·BM25 + 0.95·dense ─► top k
-       └─ dense scores, every document ── top 100 ─┘
-```
-
-- **Candidates** (`hybrid.py`): both searches are exact, so every candidate's
-  BM25 and dense scores are both known, even for a document only one retriever
-  returned. No missing score has to be guessed.
-- **Fusion** (`fusion.py`): reciprocal rank fusion, Σ w / (k + rank), and convex
-  combination of normalised scores. Theoretical min-max divides by the distance
-  from each score's floor (0 for BM25, −1 for cosine).
-- **Choosing the setting** (`evaluate_hybrid.py`): candidates are collected once
-  per query, then all 206 settings are scored on development queries as array
-  operations. Test queries are evaluated once, after the choice.
-- **Checking it travels** (`evaluate_transfer.py`): the chosen setting is named
-  once, as `hybrid.SHIPPED`, and a test fails if it disagrees with the choice in
-  the committed report. It runs unchanged on a dataset held out from every choice.
-
-## How Phase 4 works
-
-```
-query ─► embed ─► hybrid (Phase 3) ─► top 10, fused order ─► cross-encoder, in batches ─► 0.3·reranker + 0.7·fused ─► top k
-         10 ms    1 to 3 ms                                  [CLS] query [SEP] doc [SEP]   each min-max normalised
-                                                             about 22 ms per pair at 256 tokens
-                                                             before each batch: will it fit the time left?
-```
-
-- **Cross-encoder** (`rerank.py`): one forward pass per (query, document) pair,
-  the pair cut to a token budget, one logit out. Pinned to a commit of its
-  weights, like the embedding model. Scores are cached under (model, revision,
-  length, query, document), with each text's length hashed before it so no two
-  pairs can share a key.
-- **Blending** (`rerank.py`): the reranker's score and the fused score, each
-  min-max normalised over the candidates, mixed by a weight. Weight 0 is the
-  hybrid unchanged; ties keep the fused order.
-- **Time budget** (`rerank.py`): candidates are scored in batches in fused
-  order; before each batch, a cost model (milliseconds per token, fitted at
-  start-up on the serving machine) predicts whether it fits in the time left.
-  If not, only the candidates already scored are reordered, and the result
-  says how many.
-- **Measuring cost** (`bench_rerank.py`): every setting timed end to end on the
-  serving machine, written to `reports/phase4/latency.json`; the evaluation
-  reads it, so the choice can only pick what this machine can afford.
-- **Choosing and testing** (`evaluate_rerank.py`): 132 settings on development
-  queries, the best that fits the budget shipped as `rerank.SHIPPED`; test
-  queries scored once, against the ceiling a perfect reranker of the same
-  candidates would reach.
-
-## How Phase 5 works
-
-```
-put:     chunk + embed (no lock) ─ BEGIN ─ document, chunks, postings, embeddings, outbox("index") ─ COMMIT
-forget:  BEGIN ─ postings, embeddings (by reference count), chunks, document out; outbox("unindex") ─ COMMIT
-worker:  outbox rows after the index's last one ─ apply in memory ─ save the file atomically ─ prune those rows
-search:  BM25 over postings ─┐
-         cosine over index ──┼─ skip chunks SQLite no longer has ─ union ─ fuse (Phase 3) ─ top k
-open:    lock ─ load index file ─ check its history ─ replay the outbox after it ─ save ─ prune
-         (missing, damaged, foreign, another history, needs pruned rows: rebuild from SQLite)
-erase:   forget ─ index catches up and is saved ─ outbox pruned ─ WAL folded in and truncated (checked)
-```
-
-- **Store** (`store.py`): one SQLite file, the only source of truth. WAL mode,
-  `synchronous=FULL` with `fullfsync`, foreign keys, `secure_delete`. One
-  document per transaction; the same text again changes nothing; a new text
-  replaces the old atomically. Embeddings are content-addressed with reference
-  counts. Chunk and outbox ids are never reused; every outbox row carries a
-  random nonce, and rows the saved index includes are pruned.
-- **Keyword index** (`store.py`): our own postings table with document
-  frequencies and collection statistics kept in the same transaction, scored
-  with Phase 1's formula in Phase 1's order of operations.
-- **Vector index** (`vector_store.py`): exact search in memory, rows in chunk-id
-  order, saved by write-then-rename with a checksum. The file records the last
-  outbox row it includes, by id and nonce; recovery checks that it belongs to
-  this database's history and replays the rest. Replay is idempotent and
-  ordered, and refuses to cross a gap.
-- **Erasure** (`engine.py`): `forget(erase=True)` removes every copy this store
-  controls before returning: the vector from the index file, the outbox row,
-  and old pages from the write-ahead log. One engine per store, enforced by a
-  lock.
-- **Search** (`engine.py`): Phase 3's candidates and fusion over chunk ids. A
-  vector hit whose chunk is gone is skipped before it can take a candidate's
-  place; a chunk newer than the index gets its cosine from SQLite.
-- **Crash tests** (`crashpoints.py`, `crash.py`): a child process works through
-  a seeded sequence of puts, repeats, forgets and checkpoints, acknowledging
-  each; the parent kills it, recovers, and recounts everything. Named crash
-  points let a test die exactly between writing and committing, between
-  writing and renaming the index file, inside recovery, and so on.
-
-## How Phase 6 works
-
-```
-remember:  BEGIN ─ chat document (searchable now), turn, extraction_queue row ─ COMMIT
-extract:   due turns ─ model, no transaction open ─ BEGIN ─ assertions, derive affected slots, dequeue ─ COMMIT
-           (failure: back off 60 s × 2^n, give up after 5 attempts, the turn still searchable)
-forget:    BEGIN ─ the turn's assertions out, derive again, turn and its document out ─ COMMIT
-read:      belief rows where recorded_from ≤ known_at < recorded_to and valid_from ≤ as_of < valid_to
-recall:    memories that hold then ─ hybrid search restricted to their chunks ─ top k
-```
-
-- **Timeline** (`timeline.py`): from one slot's assertions, its periods and
-  every belief about them. Five rules: a correction voids what it names; place
-  by valid time; same instant, later heard wins; equal neighbours merge; a
-  period ends where the next starts.
-- **Extraction** (`extract.py`): a fact is a sentence, plus a slot from a fixed
-  list of 20 and a value when it is a changing attribute. Claude through the
-  Messages API, standard library only: retries with jitter on 429 and 5xx, a
-  hard call budget, a parser that repairs one bad fact instead of failing the
-  turn, and a stop with the API's own message when a request is rejected.
-- **Memory** (`memory.py`): one memory per (owner, slot, value), a document in
-  the store. Extraction runs through its own queue, the outbox pattern again.
-  `verify()` derives everything again and compares.
-- **Measurements** (`temporal.py`, `longmemeval.py`, `evaluate_memory.py`): the
-  suite; LongMemEval_S at a pinned commit, each question searched over its own
-  history with Phase 1 to 3's searchers.
-
 ## Design decisions
+
+The six that shaped the most code:
+
+| Decision | Why | Alternative considered |
+| --- | --- | --- |
+| Match a published baseline before improving anything | A metric bug or a tokenizer difference would silently shift every later comparison | Trust our own numbers |
+| Tune on development queries only | Test queries are used once, to check the choice | Pick the best setting on test, which overstates the gain |
+| Only settings whose measured p95 fits the budget can be chosen | A setting the serving machine can't afford isn't a result, it's a wish | Choose on quality, then hope it's fast enough |
+| SQLite is the only source of truth; the vector index is derived through an outbox | Two stores can't commit together; with an outbox, a crash leaves only work to redo, never a disagreement | Write both and hope |
+| Assertions never change; memories are derived from them | Late news, "what did we believe then" and exact forgetting all need the history, which in-place edits destroy | Phase 0's `memories` rows with `valid_to` and `superseded_by`, edited as news arrives |
+| Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
+
+<details>
+<summary>All 34 decisions, each with the alternative considered</summary>
 
 | Decision | Why | Alternative considered |
 | --- | --- | --- |
@@ -571,6 +735,8 @@ recall:    memories that hold then ─ hybrid search restricted to their chunks 
 | Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
 | A correction names the value it corrects, resolved at derivation | A model gives days, not times, so "same instant" can't express a correction; resolving late keeps forgetting exact | Copy the wrong statement's timestamp at write time |
 | Measure retrieval on LongMemEval, not answers | Answers need ~90,000 extraction calls, an answering model and a judge | End-to-end QA |
+
+</details>
 
 ## Repository layout
 
@@ -611,7 +777,8 @@ src/memret/
     temporal.py    the temporal suite's runner (temporal_suite.json holds the scenarios)
     longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
     evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
-tests/             360 tests
+examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
+tests/             362 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
