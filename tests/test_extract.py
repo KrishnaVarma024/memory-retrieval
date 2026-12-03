@@ -100,7 +100,8 @@ def test_claude_sends_the_turn_and_parses_the_reply():
     x = claude(t)
     assert x.extract(TURN, [], ["home_city"]) == [Fact("Lives in Atlanta", "home_city", "atlanta", "2026-03-03T00:00:00Z")]
     sent = t.requests[0]
-    assert sent["temperature"] == 0 and "I moved to Atlanta" in sent["messages"][0]["content"]
+    assert "temperature" not in sent  # claude-haiku-5-5 rejects it
+    assert "I moved to Atlanta" in sent["messages"][0]["content"]
     assert "NOW: 2026-03-10" in sent["messages"][0]["content"] and "KNOWN_SLOTS: home_city" in sent["messages"][0]["content"]
     assert x.usage == {"input_tokens": 100, "output_tokens": 20}
 
@@ -121,6 +122,13 @@ def test_transient_errors_past_the_retries_fail_the_turn_not_the_run():
 def test_a_rejected_request_stops_the_run(code):
     with pytest.raises(ExtractionStopped):
         claude(Transport(http_error(code))).extract(TURN, [], [])
+
+
+def test_temperature_is_sent_only_when_asked_for():
+    t = Transport(reply('{"facts": []}'), reply('{"facts": []}'))
+    claude(t).extract(TURN, [], [])
+    claude(t, temperature=0.0).extract(TURN, [], [])
+    assert "temperature" not in t.requests[0] and t.requests[1]["temperature"] == 0.0
 
 
 def test_a_rejected_request_says_what_the_api_said():

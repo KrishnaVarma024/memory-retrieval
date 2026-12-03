@@ -346,7 +346,12 @@ was written: recall and precision, strict (same slot and value) and lenient
 capped by `--max-calls` (default 200).
 
 It needs an API key, so it runs on the owner's machine with the key in the
-environment, never in the repository or a log:
+environment, never in the repository or a log. The first real call was
+rejected: claude-haiku-5-5 refuses `temperature` ("deprecated for this
+model"), which the fake API in the tests had happily accepted. The extractor
+now sends none unless asked, so two runs can differ; the report keeps every
+turn's extracted facts. The stop-with-the-API's-message change paid for itself
+on that call.
 
 ```bash
 ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction
@@ -399,7 +404,7 @@ dropped.
 **How do we know it is correct?** The suite, 58 of 58, with `verify()` after
 every scenario, and shown to fail when each rule is broken. Unit tests for
 every rule of the timeline, the parser's repairs, the retry and stop logic
-against a fake API, and the memory API. 15 crash points. 357 tests in all.
+against a fake API, and the memory API. 15 crash points. 358 tests in all.
 What we don't know yet: how often a real model extracts the facts the suite
 expects (the extraction run), and whether supersession improves answers.
 

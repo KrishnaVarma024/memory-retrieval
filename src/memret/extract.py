@@ -161,15 +161,21 @@ class ClaudeExtractor:
     request (400, 401, 403, 404) raises ExtractionStopped: retrying the same
     request can't fix it. `max_calls` caps the HTTP calls this object will
     ever make, retries included, so a run can't spend more than you allowed.
+
+    No `temperature` is sent unless one is given: newer models, claude-haiku-5-5
+    among them, reject the parameter (HTTP 400, "`temperature` is deprecated for
+    this model"). So two runs can extract slightly different facts; the
+    evaluation report keeps what was extracted, turn by turn.
     """
 
     URL = "https://api.anthropic.com/v1/messages"
 
     def __init__(self, model: str = "claude-haiku-5-5", *, api_key: str | None = None, max_calls: int = 500,
-                 retries: int = 3, timeout: float = 60.0, max_tokens: int = 1024,
+                 retries: int = 3, timeout: float = 60.0, max_tokens: int = 1024, temperature: float | None = None,
                  transport: Callable[[urllib.request.Request, float], bytes] | None = None,
                  sleep: Callable[[float], None] = time.sleep, seed: int = 0):
         self.model, self.max_calls, self.retries, self.timeout, self.max_tokens = model, max_calls, retries, timeout, max_tokens
+        self.temperature = temperature
         self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
         self.transport = transport or _urlopen
         self.sleep, self.rng = sleep, random.Random(seed)
@@ -181,10 +187,12 @@ class ClaudeExtractor:
         if not self.api_key:
             raise ExtractionStopped("ANTHROPIC_API_KEY isn't set")
         body = {
-            "model": self.model, "max_tokens": self.max_tokens, "temperature": 0,
+            "model": self.model, "max_tokens": self.max_tokens,
             "system": SYSTEM_PROMPT.replace("SLOTS", ", ".join(SLOTS)),
             "messages": [{"role": "user", "content": self._prompt(turn, context, known_slots)}],
         }
+        if self.temperature is not None:  # only for models that still take it
+            body["temperature"] = self.temperature
         reply = self._call(body)
         try:
             text = "".join(block.get("text", "") for block in reply["content"] if block.get("type") == "text")

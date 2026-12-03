@@ -312,7 +312,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 357 tests, under a minute, no network
+uv run pytest -q                              # 358 tests, under a minute, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -519,10 +519,9 @@ recall:    memories that hold then ─ hybrid search restricted to their chunks 
   period ends where the next starts.
 - **Extraction** (`extract.py`): a fact is a sentence, plus a slot from a fixed
   list of 20 and a value when it is a changing attribute. Claude through the
-  Messages API, standard library only: temperature 0, retries with jitter on
-  429 and 5xx, a hard call budget, a parser that repairs one bad fact instead of
-  failing the turn, and a stop with the API's own message when a request is
-  rejected.
+  Messages API, standard library only: retries with jitter on 429 and 5xx, a
+  hard call budget, a parser that repairs one bad fact instead of failing the
+  turn, and a stop with the API's own message when a request is rejected.
 - **Memory** (`memory.py`): one memory per (owner, slot, value), a document in
   the store. Extraction runs through its own queue, the outbox pattern again.
   `verify()` derives everything again and compares.
@@ -608,7 +607,7 @@ src/memret/
     temporal.py    the temporal suite's runner (temporal_suite.json holds the scenarios)
     longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
     evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
-tests/             357 tests
+tests/             358 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
