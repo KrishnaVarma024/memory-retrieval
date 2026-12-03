@@ -1,0 +1,1370 @@
+{
+ "model": "claude-haiku-5-5",
+ "calls": 43,
+ "usage": {
+  "input_tokens": 32673,
+  "output_tokens": 3770
+ },
+ "max_calls": 200,
+ "checks_passed": 57,
+ "checks_close": 58,
+ "checks": 58,
+ "facts": {
+  "written": 42,
+  "extracted": 43,
+  "found_strict": 40,
+  "extra_strict": 3,
+  "found_lenient": 40,
+  "extra_lenient": 3
+ },
+ "recall": {
+  "strict": 0.9523809523809523,
+  "lenient": 0.9523809523809523
+ },
+ "precision": {
+  "strict": 0.9302325581395349,
+  "lenient": 0.9302325581395349
+ },
+ "repairs": [],
+ "scenarios": [
+  {
+   "scenario": "moving city",
+   "checks": 5,
+   "passed": 5,
+   "close": 5,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "restating is not repeating",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "changing back",
+   "checks": 4,
+   "passed": 4,
+   "close": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "late news about the past",
+   "checks": 4,
+   "passed": 4,
+   "close": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "future plans",
+   "checks": 4,
+   "passed": 4,
+   "close": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "a correction",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "two reports about the same day",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "correcting a plan, then forgetting the mistake",
+   "checks": 5,
+   "passed": 5,
+   "close": 5,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "moving the same day",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "an earlier start, learned later",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "forgetting the change",
+   "checks": 4,
+   "passed": 4,
+   "close": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "forgetting a standalone fact",
+   "checks": 4,
+   "passed": 4,
+   "close": 4,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "evidence from two turns",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "two deadlines",
+   "checks": 3,
+   "passed": 3,
+   "close": 3,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "nothing to remember",
+   "checks": 2,
+   "passed": 2,
+   "close": 2,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "the assistant's words aren't the user's facts",
+   "checks": 2,
+   "passed": 2,
+   "close": 2,
+   "failed": [],
+   "verify_problems": []
+  },
+  {
+   "scenario": "before we knew anything",
+   "checks": 3,
+   "passed": 2,
+   "close": 3,
+   "failed": [
+    {
+     "at": "2026-05-02T00:00:00Z",
+     "check": {
+      "slot": "pet",
+      "expect": "golden retriever called Maple"
+     },
+     "got": "golden retriever named maple",
+     "close": true
+    }
+   ],
+   "verify_problems": []
+  }
+ ],
+ "turns": [
+  {
+   "scenario": "moving city",
+   "turn": "I live in Boston, have done for years.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Boston.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "moving city",
+   "turn": "Anyway, can you suggest a good book on statistics?",
+   "written": 0,
+   "extracted": 0,
+   "found_strict": 0,
+   "extra_strict": 0,
+   "found_lenient": 0,
+   "extra_lenient": 0,
+   "written_facts": [],
+   "extracted_facts": []
+  },
+  {
+   "scenario": "moving city",
+   "turn": "Big news: I just moved to Atlanta!",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta.",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "Just so you know, I'm vegetarian.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian.",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "Remember I don't eat meat, I'm vegetarian.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian and does not eat meat",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "Still vegetarian, so no steakhouses please.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian.",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "As a vegetarian, what should I cook tonight?",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "I play tennis on weekends.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Plays tennis on weekends",
+     "slot": "",
+     "value": "plays tennis on weekends",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Plays tennis on weekends.",
+     "slot": "favorite_sport",
+     "value": "tennis",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "restating is not repeating",
+   "turn": "My daughter just started school.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Has a daughter who just started school",
+     "slot": "",
+     "value": "has a daughter who just started school",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Has a daughter who recently started school.",
+     "slot": "",
+     "value": "has a daughter who recently started school",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "changing back",
+   "turn": "I work at Acme as a data analyst.",
+   "written": 2,
+   "extracted": 2,
+   "found_strict": 2,
+   "extra_strict": 0,
+   "found_lenient": 2,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Acme",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Works as a data analyst",
+     "slot": "job_title",
+     "value": "data analyst",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Acme.",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Works as a data analyst.",
+     "slot": "job_title",
+     "value": "data analyst",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "changing back",
+   "turn": "I left Acme and joined Stripe this week.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Stripe",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Stripe, having joined this week after leaving Acme.",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "changing back",
+   "turn": "Stripe wasn't for me, I'm back at Acme now.",
+   "written": 1,
+   "extracted": 2,
+   "found_strict": 1,
+   "extra_strict": 1,
+   "found_lenient": 1,
+   "extra_lenient": 1,
+   "written_facts": [
+    {
+     "text": "Works at Acme",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Acme again after a stint at Stripe.",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "No longer works at Stripe.",
+     "slot": "",
+     "value": "no longer works at stripe",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "late news about the past",
+   "turn": "I'm based in Boston.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Based in Boston.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "late news about the past",
+   "turn": "I forgot to tell you, I moved to Atlanta back on 15 February.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": "2026-02-15T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta, having moved there on 15 February 2026.",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": "2026-02-15T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "future plans",
+   "turn": "I'm an engineer at Acme.",
+   "written": 2,
+   "extracted": 2,
+   "found_strict": 2,
+   "extra_strict": 0,
+   "found_lenient": 2,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Acme",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Works as an engineer",
+     "slot": "job_title",
+     "value": "engineer",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works as an engineer.",
+     "slot": "job_title",
+     "value": "engineer",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Works at Acme.",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "future plans",
+   "turn": "I accepted an offer from Stripe! I start on 1 June.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Stripe",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": "2026-06-01T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Accepted a job offer from Stripe, starting 1 June 2026.",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": "2026-06-01T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "a correction",
+   "turn": "I just moved to Austin.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Austin",
+     "slot": "home_city",
+     "value": "austin",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Austin",
+     "slot": "home_city",
+     "value": "austin",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "a correction",
+   "turn": "Sorry, typo: I meant Atlanta, not Austin.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": "austin"
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": "austin"
+    }
+   ]
+  },
+  {
+   "scenario": "two reports about the same day",
+   "turn": "I work at Globex.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Globex",
+     "slot": "employer",
+     "value": "globex",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Globex.",
+     "slot": "employer",
+     "value": "globex",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "two reports about the same day",
+   "turn": "Big news: I started at Acme on 1 March.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Acme",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": "2026-03-01T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Acme since 2026-03-01",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": "2026-03-01T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "two reports about the same day",
+   "turn": "Job update: Acme fell through, it's Initech, same start date, 1 March.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Initech",
+     "slot": "employer",
+     "value": "initech",
+     "valid_from": "2026-03-01T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works at Initech, which replaced Acme as the employer; start date is 1 March 2026.",
+     "slot": "employer",
+     "value": "initech",
+     "valid_from": "2026-03-01T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "correcting a plan, then forgetting the mistake",
+   "turn": "I'm an engineer at Acme.",
+   "written": 2,
+   "extracted": 2,
+   "found_strict": 2,
+   "extra_strict": 0,
+   "found_lenient": 2,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Acme",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Works as an engineer",
+     "slot": "job_title",
+     "value": "engineer",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Works as an engineer.",
+     "slot": "job_title",
+     "value": "engineer",
+     "valid_from": null,
+     "corrects": null
+    },
+    {
+     "text": "Employed at Acme.",
+     "slot": "employer",
+     "value": "acme",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "correcting a plan, then forgetting the mistake",
+   "turn": "I accepted an offer from Stripe! I start on 1 June.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Stripe",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": "2026-06-01T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Accepted a job offer from Stripe, starting 1 June 2026.",
+     "slot": "employer",
+     "value": "stripe",
+     "valid_from": "2026-06-01T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "correcting a plan, then forgetting the mistake",
+   "turn": "Wait, sorry, not Stripe: the offer is from Square.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Works at Square",
+     "slot": "employer",
+     "value": "square",
+     "valid_from": null,
+     "corrects": "stripe"
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Accepted a job offer from Square.",
+     "slot": "employer",
+     "value": "square",
+     "valid_from": null,
+     "corrects": "stripe"
+    }
+   ]
+  },
+  {
+   "scenario": "moving the same day",
+   "turn": "I'm in Boston for now.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Currently in Boston, though it may be temporary.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "moving the same day",
+   "turn": "Moved to Atlanta today!",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": "2026-03-01T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta.",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "an earlier start, learned later",
+   "turn": "Boston has been home for ages.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Boston.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "an earlier start, learned later",
+   "turn": "Settling into Atlanta nicely.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "an earlier start, learned later",
+   "turn": "Actually I've been in Atlanta since 10 February.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": "2026-02-10T00:00:00Z",
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta, since 2026-02-10.",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": "2026-02-10T00:00:00Z",
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "forgetting the change",
+   "turn": "I live in Boston.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Boston.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "forgetting the change",
+   "turn": "I moved to Atlanta.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Atlanta",
+     "slot": "home_city",
+     "value": "atlanta",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "forgetting a standalone fact",
+   "turn": "I've started learning the cello.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 0,
+   "extra_strict": 1,
+   "found_lenient": 0,
+   "extra_lenient": 1,
+   "written_facts": [
+    {
+     "text": "Is learning the cello",
+     "slot": "",
+     "value": "is learning the cello",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Has recently started learning the cello.",
+     "slot": "",
+     "value": "has recently started learning the cello",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "forgetting a standalone fact",
+   "turn": "And I go climbing twice a week.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Goes climbing twice a week",
+     "slot": "",
+     "value": "goes climbing twice a week",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Goes climbing twice a week.",
+     "slot": "fitness_goal",
+     "value": "climbing twice a week",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "evidence from two turns",
+   "turn": "I'm vegetarian.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian.",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "evidence from two turns",
+   "turn": "Vegetarian here, any recipes?",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Is vegetarian",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Is vegetarian.",
+     "slot": "diet",
+     "value": "vegetarian",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "two deadlines",
+   "turn": "My thesis is due on 1 May.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Thesis due 1 May 2026",
+     "slot": "deadline:thesis",
+     "value": "2026-05-01",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Thesis is due on 1 May 2026.",
+     "slot": "deadline:thesis",
+     "value": "2026-05-01",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "two deadlines",
+   "turn": "Also my visa paperwork has to be in by 15 April.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Visa paperwork due 15 April 2026",
+     "slot": "deadline:visa",
+     "value": "2026-04-15",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Visa paperwork has to be submitted by 15 April 2026.",
+     "slot": "deadline:visa",
+     "value": "2026-04-15",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "two deadlines",
+   "turn": "Good news, the thesis deadline moved to 5 June.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Thesis due 5 June 2026",
+     "slot": "deadline:thesis",
+     "value": "2026-06-05",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Thesis deadline is 5 June 2026.",
+     "slot": "deadline:thesis",
+     "value": "2026-06-05",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "nothing to remember",
+   "turn": "Hi! How are you today?",
+   "written": 0,
+   "extracted": 0,
+   "found_strict": 0,
+   "extra_strict": 0,
+   "found_lenient": 0,
+   "extra_lenient": 0,
+   "written_facts": [],
+   "extracted_facts": []
+  },
+  {
+   "scenario": "nothing to remember",
+   "turn": "What's the capital of Australia?",
+   "written": 0,
+   "extracted": 0,
+   "found_strict": 0,
+   "extra_strict": 0,
+   "found_lenient": 0,
+   "extra_lenient": 0,
+   "written_facts": [],
+   "extracted_facts": []
+  },
+  {
+   "scenario": "nothing to remember",
+   "turn": "If I lived in Paris, would I need a car?",
+   "written": 0,
+   "extracted": 0,
+   "found_strict": 0,
+   "extra_strict": 0,
+   "found_lenient": 0,
+   "extra_lenient": 0,
+   "written_facts": [],
+   "extracted_facts": []
+  },
+  {
+   "scenario": "the assistant's words aren't the user's facts",
+   "turn": "I live in Boston and the winters are getting to me.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 1,
+   "extra_strict": 0,
+   "found_lenient": 1,
+   "extra_lenient": 0,
+   "written_facts": [
+    {
+     "text": "Lives in Boston",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Lives in Boston.",
+     "slot": "home_city",
+     "value": "boston",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  },
+  {
+   "scenario": "before we knew anything",
+   "turn": "I have a golden retriever called Maple.",
+   "written": 1,
+   "extracted": 1,
+   "found_strict": 0,
+   "extra_strict": 1,
+   "found_lenient": 0,
+   "extra_lenient": 1,
+   "written_facts": [
+    {
+     "text": "Has a golden retriever called Maple",
+     "slot": "pet",
+     "value": "golden retriever called maple",
+     "valid_from": null,
+     "corrects": null
+    }
+   ],
+   "extracted_facts": [
+    {
+     "text": "Has a golden retriever named Maple.",
+     "slot": "pet",
+     "value": "golden retriever named maple",
+     "valid_from": null,
+     "corrects": null
+    }
+   ]
+  }
+ ],
+ "machine": "macOS-26.7.4-arm64-arm-64bit, 8 CPUs",
+ "seconds": 46.0
+}

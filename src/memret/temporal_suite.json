@@ -1,0 +1,263 @@
+{
+  "about": "Phase 6's gate: scripted conversations where facts change, with the right answer at each date. Each step happens at system time 'at'. A 'say' step stores a turn (said at 'said', default 'at') and extracts it at 'at'; 'facts' is what a perfect extractor finds in it; a correction names the value it says was wrong in 'corrects'. 'as_of' (valid time) and 'known_at' (record time) default to the step's 'at'. Values are compared after normalise().",
+  "scenarios": [
+    {
+      "name": "moving city",
+      "about": "A new value ends the old one where it starts; the old one stays in history and never comes back in recall.",
+      "steps": [
+        {"at": "2026-01-10T09:00:00Z", "say": {"session": "a", "text": "I live in Boston, have done for years.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-01-10T09:01:00Z", "say": {"session": "a", "text": "Anyway, can you suggest a good book on statistics?", "facts": []}},
+        {"at": "2026-02-01T00:00:00Z", "check": {"slot": "home_city", "expect": "Boston"}},
+        {"at": "2026-03-02T18:00:00Z", "say": {"session": "b", "text": "Big news: I just moved to Atlanta!",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta"}]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "home_city", "expect": "Atlanta"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-02-15T00:00:00Z", "expect": "Boston"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"history": "home_city", "expect": [
+          ["Boston", "2026-01-10T09:00:00Z", "2026-03-02T18:00:00Z"], ["Atlanta", "2026-03-02T18:00:00Z", null]]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"recall": "which city does the user live in, Boston?", "expect_values": ["Atlanta"], "absent_values": ["Boston"]}}
+      ]
+    },
+    {
+      "name": "restating is not repeating",
+      "about": "The same fact said four times is one memory with four pieces of evidence, so it can't crowd others out of recall.",
+      "steps": [
+        {"at": "2026-01-05T08:00:00Z", "say": {"session": "a", "text": "Just so you know, I'm vegetarian.",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-01-20T08:00:00Z", "say": {"session": "b", "text": "Remember I don't eat meat, I'm vegetarian.",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-02-03T08:00:00Z", "say": {"session": "c", "text": "Still vegetarian, so no steakhouses please.",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-02-14T08:00:00Z", "say": {"session": "d", "text": "As a vegetarian, what should I cook tonight?",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-02-15T08:00:00Z", "say": {"session": "d", "text": "I play tennis on weekends.",
+          "facts": [{"text": "Plays tennis on weekends"}]}},
+        {"at": "2026-02-16T08:00:00Z", "say": {"session": "d", "text": "My daughter just started school.",
+          "facts": [{"text": "Has a daughter who just started school"}]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"facts_count": 3}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"history": "diet", "expect": [["vegetarian", "2026-01-05T08:00:00Z", null]]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"recall": "vegetarian food", "k": 3, "distinct": 3}}
+      ]
+    },
+    {
+      "name": "changing back",
+      "about": "A value can return; each stretch is its own period of the same memory.",
+      "steps": [
+        {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I work at Acme as a data analyst.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"},
+                    {"text": "Works as a data analyst", "slot": "job_title", "value": "data analyst"}]}},
+        {"at": "2026-03-01T10:00:00Z", "say": {"session": "b", "text": "I left Acme and joined Stripe this week.",
+          "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe"}]}},
+        {"at": "2026-06-01T10:00:00Z", "say": {"session": "c", "text": "Stripe wasn't for me, I'm back at Acme now.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"}]}},
+        {"at": "2026-07-01T00:00:00Z", "check": {"slot": "employer", "expect": "Acme"}},
+        {"at": "2026-07-01T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-04-01T00:00:00Z", "expect": "Stripe"}},
+        {"at": "2026-07-01T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Acme", "2026-01-03T10:00:00Z", "2026-03-01T10:00:00Z"], ["Stripe", "2026-03-01T10:00:00Z", "2026-06-01T10:00:00Z"],
+          ["Acme", "2026-06-01T10:00:00Z", null]]}},
+        {"at": "2026-07-01T00:00:00Z", "check": {"slot": "job_title", "expect": "data analyst"}}
+      ]
+    },
+    {
+      "name": "late news about the past",
+      "about": "Placed by valid time, not arrival: told in April about a February move. What we believed in March stays answerable.",
+      "steps": [
+        {"at": "2026-01-05T12:00:00Z", "say": {"session": "a", "text": "I'm based in Boston.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "home_city", "expect": "Boston"}},
+        {"at": "2026-04-02T12:00:00Z", "say": {"session": "b", "text": "I forgot to tell you, I moved to Atlanta back on 15 February.",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "valid_from": "2026-02-15"}]}},
+        {"at": "2026-04-10T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T00:00:00Z", "expect": "Atlanta"}},
+        {"at": "2026-04-10T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T00:00:00Z", "known_at": "2026-03-01T00:00:00Z", "expect": "Boston"}},
+        {"at": "2026-04-10T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-02-10T00:00:00Z", "expect": "Boston"}}
+      ]
+    },
+    {
+      "name": "future plans",
+      "about": "A fact that starts in the future isn't current until then.",
+      "steps": [
+        {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I'm an engineer at Acme.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"},
+                    {"text": "Works as an engineer", "slot": "job_title", "value": "engineer"}]}},
+        {"at": "2026-02-10T10:00:00Z", "say": {"session": "b", "text": "I accepted an offer from Stripe! I start on 1 June.",
+          "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "2026-06-01"}]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "expect": "Acme"}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-06-02T00:00:00Z", "expect": "Stripe"}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"recall": "where does the user work", "expect_values": ["Acme"], "absent_values": ["Stripe"]}},
+        {"at": "2026-06-05T00:00:00Z", "check": {"slot": "employer", "expect": "Stripe"}}
+      ]
+    },
+    {
+      "name": "a correction",
+      "about": "'I meant Atlanta, not Austin' voids Austin from when it was said to hold: the wrong value was never true, though we believed it for ten minutes.",
+      "steps": [
+        {"at": "2026-03-01T09:00:00Z", "say": {"session": "a", "text": "I just moved to Austin.",
+          "facts": [{"text": "Lives in Austin", "slot": "home_city", "value": "Austin"}]}},
+        {"at": "2026-03-01T09:10:00Z", "say": {"session": "a", "text": "Sorry, typo: I meant Atlanta, not Austin.",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "corrects": "Austin"}]}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"history": "home_city", "expect": [["Atlanta", "2026-03-01T09:00:00Z", null]]}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T09:05:00Z", "expect": "Atlanta"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T09:05:00Z", "known_at": "2026-03-01T09:05:00Z", "expect": "Austin"}}
+      ]
+    },
+    {
+      "name": "two reports about the same day",
+      "about": "Two dated statements about the same instant: the one heard later wins, from that day on, whether or not it says it corrects the first.",
+      "steps": [
+        {"at": "2026-01-05T10:00:00Z", "say": {"session": "a", "text": "I work at Globex.",
+          "facts": [{"text": "Works at Globex", "slot": "employer", "value": "Globex"}]}},
+        {"at": "2026-03-03T10:00:00Z", "say": {"session": "b", "text": "Big news: I started at Acme on 1 March.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-05T10:00:00Z", "say": {"session": "c", "text": "Job update: Acme fell through, it's Initech, same start date, 1 March.",
+          "facts": [{"text": "Works at Initech", "slot": "employer", "value": "Initech", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "employer", "expect": "Initech"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Globex", "2026-01-05T10:00:00Z", "2026-03-01T00:00:00Z"], ["Initech", "2026-03-01T00:00:00Z", null]]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-03-02T00:00:00Z", "known_at": "2026-03-04T00:00:00Z", "expect": "Acme"}}
+      ]
+    },
+    {
+      "name": "correcting a plan, then forgetting the mistake",
+      "about": "A correction of a future plan keeps the plan's start. Forget the plan and the correction stands on its own, at its own time: as if the plan had never been said.",
+      "steps": [
+        {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I'm an engineer at Acme.",
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"},
+                    {"text": "Works as an engineer", "slot": "job_title", "value": "engineer"}]}},
+        {"at": "2026-02-10T10:00:00Z", "say": {"session": "b", "text": "I accepted an offer from Stripe! I start on 1 June.",
+          "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "2026-06-01"}]}},
+        {"at": "2026-02-10T10:02:00Z", "say": {"session": "b", "text": "Wait, sorry, not Stripe: the offer is from Square.",
+          "facts": [{"text": "Works at Square", "slot": "employer", "value": "Square", "corrects": "Stripe"}]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Acme", "2026-01-03T10:00:00Z", "2026-06-01T00:00:00Z"], ["Square", "2026-06-01T00:00:00Z", null]]}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "expect": "Acme"}},
+        {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "as_of": "2026-06-02T00:00:00Z", "expect": "Square"}},
+        {"at": "2026-03-05T00:00:00Z", "forget": {"session": "b", "position": 0}},
+        {"at": "2026-03-06T00:00:00Z", "check": {"history": "employer", "expect": [
+          ["Acme", "2026-01-03T10:00:00Z", "2026-02-10T10:02:00Z"], ["Square", "2026-02-10T10:02:00Z", null]]}},
+        {"at": "2026-03-06T00:00:00Z", "check": {"slot": "employer", "expect": "Square"}}
+      ]
+    },
+    {
+      "name": "moving the same day",
+      "about": "Extractors give days, not times: 'today' means from this message, not from midnight, or the evening's move would sort before the morning's Boston.",
+      "steps": [
+        {"at": "2026-03-01T09:00:00Z", "say": {"session": "a", "text": "I'm in Boston for now.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-03-01T18:00:00Z", "say": {"session": "b", "text": "Moved to Atlanta today!",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "valid_from": "2026-03-01"}]}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "expect": "Atlanta"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-01T12:00:00Z", "expect": "Boston"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"history": "home_city", "expect": [
+          ["Boston", "2026-03-01T09:00:00Z", "2026-03-01T18:00:00Z"], ["Atlanta", "2026-03-01T18:00:00Z", null]]}}
+      ]
+    },
+    {
+      "name": "an earlier start, learned later",
+      "about": "Saying a value already held started earlier moves its start back and cuts the previous value short.",
+      "steps": [
+        {"at": "2026-01-02T10:00:00Z", "say": {"session": "a", "text": "Boston has been home for ages.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-03-01T10:00:00Z", "say": {"session": "b", "text": "Settling into Atlanta nicely.",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta"}]}},
+        {"at": "2026-04-10T10:00:00Z", "say": {"session": "c", "text": "Actually I've been in Atlanta since 10 February.",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta", "valid_from": "2026-02-10"}]}},
+        {"at": "2026-04-20T00:00:00Z", "check": {"history": "home_city", "expect": [
+          ["Boston", "2026-01-02T10:00:00Z", "2026-02-10T00:00:00Z"], ["Atlanta", "2026-02-10T00:00:00Z", null]]}},
+        {"at": "2026-04-20T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-02-20T00:00:00Z", "expect": "Atlanta"}},
+        {"at": "2026-04-20T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-02-20T00:00:00Z", "known_at": "2026-03-15T00:00:00Z", "expect": "Boston"}}
+      ]
+    },
+    {
+      "name": "forgetting the change",
+      "about": "Forgetting the turn that changed a value brings the old value back, looking back too: as if it was never said.",
+      "steps": [
+        {"at": "2026-01-10T09:00:00Z", "say": {"session": "a", "text": "I live in Boston.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-03-02T18:00:00Z", "say": {"session": "b", "text": "I moved to Atlanta.",
+          "facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta"}]}},
+        {"at": "2026-04-01T00:00:00Z", "forget": {"session": "b", "position": 0}},
+        {"at": "2026-04-02T00:00:00Z", "check": {"slot": "home_city", "expect": "Boston"}},
+        {"at": "2026-04-02T00:00:00Z", "check": {"slot": "home_city", "as_of": "2026-03-20T00:00:00Z", "known_at": "2026-03-20T00:00:00Z", "expect": "Boston"}},
+        {"at": "2026-04-02T00:00:00Z", "check": {"history": "home_city", "expect": [["Boston", "2026-01-10T09:00:00Z", null]]}},
+        {"at": "2026-04-02T00:00:00Z", "check": {"chats": "Atlanta", "absent_turns": ["b#0"]}}
+      ]
+    },
+    {
+      "name": "forgetting a standalone fact",
+      "about": "A fact with one piece of evidence goes with it, from facts, recall and past-chat search.",
+      "steps": [
+        {"at": "2026-02-01T09:00:00Z", "say": {"session": "a", "text": "I've started learning the cello.",
+          "facts": [{"text": "Is learning the cello"}]}},
+        {"at": "2026-02-01T09:05:00Z", "say": {"session": "a", "text": "And I go climbing twice a week.",
+          "facts": [{"text": "Goes climbing twice a week"}]}},
+        {"at": "2026-02-02T00:00:00Z", "check": {"facts_count": 2}},
+        {"at": "2026-02-03T00:00:00Z", "forget": {"session": "a", "position": 0}},
+        {"at": "2026-02-04T00:00:00Z", "check": {"facts_count": 1}},
+        {"at": "2026-02-04T00:00:00Z", "check": {"recall": "cello", "absent_texts": ["Is learning the cello"]}},
+        {"at": "2026-02-04T00:00:00Z", "check": {"chats": "cello", "absent_turns": ["a#0"]}}
+      ]
+    },
+    {
+      "name": "evidence from two turns",
+      "about": "Forgetting one of two turns that state a fact keeps the fact, now known only from the other.",
+      "steps": [
+        {"at": "2026-01-05T08:00:00Z", "say": {"session": "a", "text": "I'm vegetarian.",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-02-05T08:00:00Z", "say": {"session": "b", "text": "Vegetarian here, any recipes?",
+          "facts": [{"text": "Is vegetarian", "slot": "diet", "value": "vegetarian"}]}},
+        {"at": "2026-03-01T00:00:00Z", "forget": {"session": "a", "position": 0}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "diet", "expect": "vegetarian"}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"history": "diet", "expect": [["vegetarian", "2026-02-05T08:00:00Z", null]]}},
+        {"at": "2026-03-02T00:00:00Z", "check": {"slot": "diet", "as_of": "2026-01-20T00:00:00Z", "expect": null}}
+      ]
+    },
+    {
+      "name": "two deadlines",
+      "about": "Qualified slots keep two things of one kind apart: moving one deadline leaves the other alone.",
+      "steps": [
+        {"at": "2026-01-15T10:00:00Z", "say": {"session": "a", "text": "My thesis is due on 1 May.",
+          "facts": [{"text": "Thesis due 1 May 2026", "slot": "deadline:thesis", "value": "2026-05-01"}]}},
+        {"at": "2026-02-02T10:00:00Z", "say": {"session": "b", "text": "Also my visa paperwork has to be in by 15 April.",
+          "facts": [{"text": "Visa paperwork due 15 April 2026", "slot": "deadline:visa", "value": "2026-04-15"}]}},
+        {"at": "2026-03-03T10:00:00Z", "say": {"session": "c", "text": "Good news, the thesis deadline moved to 5 June.",
+          "facts": [{"text": "Thesis due 5 June 2026", "slot": "deadline:thesis", "value": "2026-06-05"}]}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "deadline:thesis", "expect": "2026-06-05"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "deadline:visa", "expect": "2026-04-15"}},
+        {"at": "2026-03-10T00:00:00Z", "check": {"slot": "deadline:thesis", "as_of": "2026-02-15T00:00:00Z", "expect": "2026-05-01"}}
+      ]
+    },
+    {
+      "name": "nothing to remember",
+      "about": "Small talk and questions produce no facts, and a slot never mentioned has no value.",
+      "steps": [
+        {"at": "2026-01-01T10:00:00Z", "say": {"session": "a", "text": "Hi! How are you today?", "facts": []}},
+        {"at": "2026-01-01T10:01:00Z", "say": {"session": "a", "text": "What's the capital of Australia?", "facts": []}},
+        {"at": "2026-01-01T10:02:00Z", "say": {"session": "a", "text": "If I lived in Paris, would I need a car?", "facts": []}},
+        {"at": "2026-01-02T00:00:00Z", "check": {"facts_count": 0}},
+        {"at": "2026-01-02T00:00:00Z", "check": {"slot": "home_city", "expect": null}}
+      ]
+    },
+    {
+      "name": "the assistant's words aren't the user's facts",
+      "about": "Only the user's turns are extracted; an assistant's suggestion is searchable chat, not a memory.",
+      "steps": [
+        {"at": "2026-01-10T09:00:00Z", "say": {"session": "a", "text": "I live in Boston and the winters are getting to me.",
+          "facts": [{"text": "Lives in Boston", "slot": "home_city", "value": "Boston"}]}},
+        {"at": "2026-01-10T09:01:00Z", "say": {"session": "a", "role": "assistant", "text": "You could consider moving to San Diego, which is much warmer.", "facts": []}},
+        {"at": "2026-01-11T00:00:00Z", "check": {"slot": "home_city", "expect": "Boston"}},
+        {"at": "2026-01-11T00:00:00Z", "check": {"chats": "San Diego", "expect_turns": ["a#1"]}}
+      ]
+    },
+    {
+      "name": "before we knew anything",
+      "about": "Asked as of a record time before anything was said, memory is empty.",
+      "steps": [
+        {"at": "2026-05-01T10:00:00Z", "say": {"session": "a", "text": "I have a golden retriever called Maple.",
+          "facts": [{"text": "Has a golden retriever called Maple", "slot": "pet", "value": "golden retriever called Maple"}]}},
+        {"at": "2026-05-02T00:00:00Z", "check": {"slot": "pet", "known_at": "2026-04-01T00:00:00Z", "expect": null}},
+        {"at": "2026-05-02T00:00:00Z", "check": {"facts_count": 0, "known_at": "2026-04-01T00:00:00Z"}},
+        {"at": "2026-05-02T00:00:00Z", "check": {"slot": "pet", "expect": "golden retriever called Maple"}}
+      ]
+    }
+  ]
+}
