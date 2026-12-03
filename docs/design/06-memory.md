@@ -404,7 +404,7 @@ dropped.
 **How do we know it is correct?** The suite, 58 of 58, with `verify()` after
 every scenario, and shown to fail when each rule is broken. Unit tests for
 every rule of the timeline, the parser's repairs, the retry and stop logic
-against a fake API, and the memory API. 15 crash points. 358 tests in all.
+against a fake API, and the memory API. 15 crash points. 360 tests in all.
 What we don't know yet: how often a real model extracts the facts the suite
 expects (the extraction run), and whether supersession improves answers.
 

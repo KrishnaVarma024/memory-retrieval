@@ -48,11 +48,33 @@ def _suite_tables(runs) -> tuple[list[dict], str]:
     rows, lines = [], ["| Scenario | Checks passed |", "| --- | --- |"]
     for r in runs:
         ok = sum(c.passed for c in r.checks)
-        rows.append({"scenario": r.name, "checks": len(r.checks), "passed": ok,
-                     "failed": [{"at": c.at, "check": c.check, "got": c.got} for c in r.checks if not c.passed],
+        rows.append({"scenario": r.name, "checks": len(r.checks), "passed": ok, "close": sum(c.close for c in r.checks),
+                     "failed": [{"at": c.at, "check": c.check, "got": c.got, "close": c.close}
+                                for c in r.checks if not c.passed],
                      "verify_problems": r.problems})
         lines.append(f"| {r.name} | {ok} of {len(r.checks)} |")
     return rows, "\n".join(lines)
+
+
+def _differences(per_turn: list[dict], rows: list[dict]) -> str:
+    """Every turn where the model's facts differ from the written ones, and every failed check: what to read."""
+    def one(f):
+        out = f"{f['slot']} = {f['value']}" if f["slot"] else f["text"]
+        out += f" (from {f['valid_from'][:10]})" if f.get("valid_from") else ""
+        return out + (f" (corrects {f['corrects']})" if f.get("corrects") else "")
+
+    def show(facts):
+        return "; ".join(one(f) for f in facts) or "(none)"
+    lines = ["## Where the model differs from the written facts", "",
+             "| Scenario | Message | Written | Extracted |", "| --- | --- | --- | --- |"]
+    lines += [f"| {t['scenario']} | {t['turn']} | {show(t['written_facts'])} | {show(t['extracted_facts'])} |"
+              for t in per_turn if t["found_strict"] < t["written"] or t["extra_strict"]]
+    failed = [(r["scenario"], f) for r in rows for f in r["failed"]]
+    if failed:
+        lines += ["", "## Failed checks", "", "| Scenario | Check | Got | Close |", "| --- | --- | --- | --- |"]
+        lines += [f"| {s} | `{json.dumps(f['check'])}` | {f['got']} | {'yes' if f['close'] else 'no'} |"
+                  for s, f in failed]
+    return "\n".join(lines) + "\n"
 
 
 def temporal() -> None:
@@ -87,26 +109,31 @@ def extraction(model: str, max_calls: int) -> None:
             c = compare_facts(written, got)
             for key, value in c.items():
                 totals[key] += value
-            per_turn.append({"scenario": scenario["name"], "turn": turn.text, "written": [f.__dict__ for f in written],
-                             "extracted": [f.__dict__ for f in got], **c})
+            # The counts first: c has keys "written" and "extracted" too, and used to overwrite the facts.
+            per_turn.append({"scenario": scenario["name"], "turn": turn.text, **c,
+                             "written_facts": [f.__dict__ for f in written], "extracted_facts": [f.__dict__ for f in got]})
     passed, total = sum(r["passed"] for r in rows), sum(r["checks"] for r in rows)
+    close = sum(r["close"] for r in rows)
     recall = {m: totals[f"found_{m}"] / max(1, totals["written"]) for m in ("strict", "lenient")}
     precision = {m: totals[f"found_{m}"] / max(1, totals["extracted"]) for m in ("strict", "lenient")}
     _write("extraction", {"model": model, "calls": extractor.calls, "usage": extractor.usage, "max_calls": max_calls,
-                          "checks_passed": passed, "checks": total, "facts": dict(totals), "recall": recall,
+                          "checks_passed": passed, "checks_close": close, "checks": total, "facts": dict(totals),
+                          "recall": recall,
                           "precision": precision, "repairs": extractor.problems, "scenarios": rows, "turns": per_turn,
                           "machine": machine(), "seconds": round(time.perf_counter() - start, 1)},
            f"# Phase 6: extraction with {model}\n\nThe temporal suite with {model} extracting the facts instead of "
            f"the written ones. {extractor.calls} API calls, {extractor.usage['input_tokens']:,} input and "
            f"{extractor.usage['output_tokens']:,} output tokens. Machine: {machine()}.\n\n"
-           f"**Suite checks passed: {passed} of {total}.**\n\n"
+           f"**Suite checks passed: {passed} of {total}**; {close} of {total} counting a slot value worded "
+           "differently, with at least half its words shared, as right.\n\n"
            "| Facts | Strict | Lenient |\n| --- | --- | --- |\n"
            f"| Recall (written facts found) | {recall['strict']:.1%} | {recall['lenient']:.1%} |\n"
            f"| Precision (extracted facts that were written) | {precision['strict']:.1%} | {precision['lenient']:.1%} |\n\n"
            f"Written facts: {totals['written']}; extracted: {totals['extracted']}. Strict: same slot and value; "
            "lenient: one value contains the other. Standalone facts match on half their words either way. "
-           f"Facts the parser repaired or dropped: {len(extractor.problems)}.\n\n{table}\n")
-    print(f"extraction: {passed} of {total} checks; recall {recall}; precision {precision}; {extractor.calls} calls")
+           f"Facts the parser repaired or dropped: {len(extractor.problems)}.\n\n{table}\n\n"
+           + _differences(per_turn, rows))
+    print(f"extraction: {passed} of {total} checks ({close} close); recall {recall}; precision {precision}; {extractor.calls} calls")
 
 
 def longmemeval(retrievers: list[str], per_type: int, path: Path) -> None:

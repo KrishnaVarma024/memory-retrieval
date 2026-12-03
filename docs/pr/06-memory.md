@@ -37,7 +37,7 @@ all leave the memory as if things had been said right the first time.
 | `engine.py`, `vector_store.py` | `search(..., allowed=)`, `refresh()` | The allowed set is applied inside both retrievers, so neither spends a candidate place on an excluded chunk |
 | `temporal.py`, `temporal_suite.json` | The suite and its runner | Each scenario's facts are what a perfect extractor would find, written by hand |
 | `longmemeval.py`, `evaluate_memory.py` | LongMemEval_S at a pinned commit; the command with four parts | Turns ranked, a session ranked at its best turn, abstention questions left out |
-| `tests/` | 78 new tests in six files; the store's migration test now expects version 3; the lag test's bounds now come from the clock | `test_memory_crash.py`: a child killed at 15 points, and a control run |
+| `tests/` | 80 new tests in six files; the store's migration test now expects version 3; the lag test's bounds now come from the clock | `test_memory_crash.py`: a child killed at 15 points, and a control run |
 | `docs/design/06-memory.md`, `README.md` | The write-up and results | |
 
 ## Results
@@ -100,7 +100,7 @@ that fail without them.
 ## Test plan
 
 ```bash
-uv run pytest -q                                              # 358 passed
+uv run pytest -q                                              # 360 passed
 uv run python -m memret.evaluate_memory --part temporal       # 58 of 58, 0 derivation problems
 uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25
 uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25,dense,hybrid --per-type 10

@@ -1,6 +1,6 @@
 # Phase 6: the temporal suite
 
-17 scenarios, written facts (no model). Machine: Linux-6.18.44-fc-v1045-x86_64-with-glibc2.39, 2 CPUs.
+17 scenarios, written facts (no model). Machine: Linux-6.18.44-fc-v1157-x86_64-with-glibc2.39, 2 CPUs.
 
 **Checks passed: 58 of 58.** Memories that differ from a fresh derivation at the end: 0.
 

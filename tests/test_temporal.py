@@ -1,6 +1,6 @@
 from memret.embed import ModelSpec
 from memret.extract import Fact, make_fact
-from memret.temporal import compare_facts, fake_embed, load_suite, run_suite, scripted, turns_of
+from memret.temporal import compare_facts, fake_embed, load_suite, run_suite, scripted, similar, turns_of
 
 MODEL = ModelSpec("test/model", "1", 8)
 
@@ -32,3 +32,8 @@ def test_compare_facts_counts_strict_and_lenient_matches():
                  make_fact("Plays tennis at weekends"), make_fact("Has a dog")]
     assert compare_facts(written, extracted) == {"written": 2, "extracted": 3, "found_strict": 1, "extra_strict": 2,
                                                  "found_lenient": 2, "extra_lenient": 1}
+
+
+def test_similar_means_half_the_words_in_common():
+    assert similar("golden retriever called Maple", "golden retriever named Maple")  # 3 of 5 words
+    assert not similar("Boston", "Atlanta") and not similar("", "")

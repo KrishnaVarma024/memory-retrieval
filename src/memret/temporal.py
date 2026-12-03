@@ -56,6 +56,7 @@ class CheckResult:
     at: str
     passed: bool
     got: object = None
+    close: bool = False  # passed, or a slot value worded differently with half its words shared (a model's paraphrase)
 
 
 @dataclass
@@ -97,7 +98,9 @@ def run_scenario(scenario: dict, extractor: Extractor, embed: Callable, model: M
                 memory.forget_turn(owner, step["forget"]["session"], step["forget"]["position"])
             elif "check" in step:
                 passed, got = _check(memory, owner, step["check"])
-                run.checks.append(CheckResult(scenario["name"], step["check"], clock_now[0], passed, got))
+                close = passed or ("slot" in step["check"] and isinstance(got, str)
+                                   and similar(got, _norm(step["check"]["expect"])))
+                run.checks.append(CheckResult(scenario["name"], step["check"], clock_now[0], passed, got, close))
         run.extracted = recording.seen
         run.problems = memory.verify()
     finally:
@@ -149,6 +152,16 @@ def run_suite(extractor_for: Callable[[dict], Extractor], embed: Callable, model
     return runs
 
 
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", normalise(text)))
+
+
+def similar(a: str, b: str) -> bool:
+    """At least half the words in common (Jaccard >= 0.5): the same fact worded differently."""
+    x, y = _words(a), _words(b)
+    return bool(x | y) and len(x & y) / len(x | y) >= 0.5
+
+
 def compare_facts(written: list[Fact], extracted: list[Fact]) -> dict[str, int]:
     """How many written facts an extractor found, strictly and leniently, and how many it added.
 
@@ -161,16 +174,12 @@ def compare_facts(written: list[Fact], extracted: list[Fact]) -> dict[str, int]:
     def base(slot):
         return slot.split(":")[0]
 
-    def words(text):
-        return set(re.findall(r"[a-z0-9]+", normalise(text)))
-
     def match(w: Fact, e: Fact, lenient: bool) -> bool:
         if w.slot:
             if base(w.slot) != base(e.slot):
                 return False
             return w.value == e.value or (lenient and (w.value in e.value or e.value in w.value))
-        a, b = words(w.text), words(e.text)
-        return bool(a | b) and len(a & b) / len(a | b) >= 0.5
+        return similar(w.text, e.text)
 
     out = {"written": len(written), "extracted": len(extracted)}
     for mode in ("strict", "lenient"):

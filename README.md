@@ -312,7 +312,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 358 tests, under a minute, no network
+uv run pytest -q                              # 360 tests, under a minute, no network
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
 
@@ -607,7 +607,7 @@ src/memret/
     temporal.py    the temporal suite's runner (temporal_suite.json holds the scenarios)
     longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
     evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
-tests/             358 tests
+tests/             360 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands

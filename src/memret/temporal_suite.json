@@ -77,7 +77,8 @@
       "about": "A fact that starts in the future isn't current until then.",
       "steps": [
         {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I'm an engineer at Acme.",
-          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"}]}},
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"},
+                    {"text": "Works as an engineer", "slot": "job_title", "value": "engineer"}]}},
         {"at": "2026-02-10T10:00:00Z", "say": {"session": "b", "text": "I accepted an offer from Stripe! I start on 1 June.",
           "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "2026-06-01"}]}},
         {"at": "2026-03-01T00:00:00Z", "check": {"slot": "employer", "expect": "Acme"}},
@@ -120,7 +121,8 @@
       "about": "A correction of a future plan keeps the plan's start. Forget the plan and the correction stands on its own, at its own time: as if the plan had never been said.",
       "steps": [
         {"at": "2026-01-03T10:00:00Z", "say": {"session": "a", "text": "I'm an engineer at Acme.",
-          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"}]}},
+          "facts": [{"text": "Works at Acme", "slot": "employer", "value": "Acme"},
+                    {"text": "Works as an engineer", "slot": "job_title", "value": "engineer"}]}},
         {"at": "2026-02-10T10:00:00Z", "say": {"session": "b", "text": "I accepted an offer from Stripe! I start on 1 June.",
           "facts": [{"text": "Works at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "2026-06-01"}]}},
         {"at": "2026-02-10T10:02:00Z", "say": {"session": "b", "text": "Wait, sorry, not Stripe: the offer is from Square.",
