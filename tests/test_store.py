@@ -289,6 +289,18 @@ def test_a_checkpoint_blocked_by_a_reader_raises_instead_of_pretending(tmp_path)
     s.close()
 
 
+def test_timestamps_come_from_the_same_clock_as_time_time(monkeypatch):
+    # Found as a flaky failure of the test below: 2 runs in about 60. time.gmtime() with no argument
+    # reads the kernel's coarse clock, which lagged time.time() by up to 6 ms after a second ticked
+    # over (34,000 times in 8 s on the build machine), so a row could be stamped a second before a
+    # time.time() taken earlier. With time.time() pinned 4 ms past a boundary, the stamp must agree.
+    import time
+    from memret import memory, store as store_module
+    monkeypatch.setattr(time, "time", lambda: 1796409430.004)
+    assert store_module._now() == "2026-12-04T18:37:10Z"
+    assert memory.utc_now() == "2026-12-04T18:37:10Z"
+
+
 def test_outbox_times_are_read_as_utc_whatever_the_local_time_zone(store):
     import os
     import time

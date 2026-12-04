@@ -271,7 +271,10 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC, whole seconds
 
 
 def _now() -> str:
-    return time.strftime(TIME_FORMAT, time.gmtime())
+    # time.gmtime() with no argument reads C time(NULL), the kernel's coarse clock, which can still
+    # show the last second for a few ms after time.time() has moved on. Pass time.time() so every
+    # timestamp here comes from one clock.
+    return time.strftime(TIME_FORMAT, time.gmtime(time.time()))
 
 
 @dataclass(frozen=True)

@@ -54,7 +54,7 @@ Key = tuple[str, str | None]  # (slot, value) for a standalone fact (slot ''), (
 
 
 def utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))  # one clock: see store._now
 
 
 def add_seconds(when: str, seconds: float) -> str:
