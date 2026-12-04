@@ -1,0 +1,29 @@
+# Every push to main and every pull request: install exactly what uv.lock pins, then run the whole test suite.
+# The suite needs no network and no API key: the model and the Messages API are faked in the tests.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install (Python from .python-version; CPU-only torch on Linux, as pyproject.toml says)
+        run: uv sync --locked --extra dense
+      - name: Run the tests
+        run: uv run pytest -q
