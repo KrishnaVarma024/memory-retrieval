@@ -1,5 +1,7 @@
 # memory-retrieval
 
+[![tests](https://github.com/KrishnaVarma024/memory-retrieval/actions/workflows/tests.yml/badge.svg)](https://github.com/KrishnaVarma024/memory-retrieval/actions/workflows/tests.yml)
+
 **A retrieval and long-term memory engine for AI agents, built from first principles.** Keyword and
 vector search, rank fusion, reranking under a latency budget, a crash-safe store, and a memory that
 stays correct as facts change and can say what it believed when. Every number in this README is
@@ -556,9 +558,11 @@ recall:    memories that hold then ─ hybrid search restricted to their chunks 
   period ends where the next starts.
 - **Extraction** (`extract.py`): a fact is a sentence, plus a slot from a fixed
   list of 20 and a value when it is a changing attribute. Claude through the
-  Messages API, standard library only: retries with jitter on 429 and 5xx, a
-  hard call budget, a parser that repairs one bad fact instead of failing the
-  turn, and a stop with the API's own message when a request is rejected.
+  Messages API, standard library only: retries with jitter on 429 and 5xx
+  (honouring `Retry-After` up to a minute), a hard call budget, a parser that repairs
+  or drops one bad fact instead of failing the turn, a turn given up at once
+  when its reply can't fit, and a stop with the API's own message when a
+  request is rejected.
 - **Memory** (`memory.py`): one memory per (owner, slot, value), a document in
   the store. Extraction runs through its own queue, the outbox pattern again.
   `verify()` derives everything again and compares.
@@ -628,7 +632,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 362 tests, under a minute, no network
+uv run pytest -q                              # 368 tests, under a minute, no network
 ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
@@ -778,7 +782,7 @@ src/memret/
     longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
     evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
 examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
-tests/             362 tests
+tests/             368 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
@@ -820,6 +824,7 @@ docs/pr/           pull request descriptions
 - Standalone facts ("likes jazz") are deduplicated only on equal normalised text and are never
   superseded; only slots change. The slot vocabulary is fixed and English.
 - LongMemEval is retrieval only, on the S version (about 50 sessions per question).
+- Dates are UTC days: "yesterday" said late at night in India can put a fact's start up to a day off.
 
 ## Roadmap
 
