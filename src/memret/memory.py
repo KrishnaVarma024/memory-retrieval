@@ -196,7 +196,7 @@ class Memory:
             try:
                 found = self.extractor.extract(turn, context, known)
             except ExtractionFailed as err:
-                if self._record_failure(turn_id, attempts + 1, str(err)):
+                if self._record_failure(turn_id, attempts + 1 if err.retry else self.max_attempts, str(err)):
                     failed += 1
                 else:
                     gave_up += 1

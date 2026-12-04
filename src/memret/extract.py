@@ -48,7 +48,13 @@ _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?
 
 
 class ExtractionFailed(Exception):
-    """This turn's extraction failed in a way worth retrying later (a timeout, a malformed reply)."""
+    """This turn's extraction failed. retry=True (a timeout, a malformed reply): try the turn again later.
+    retry=False: this turn will fail the same way every time (its reply doesn't fit in max_tokens), so give up
+    on it now instead of spending the remaining attempts."""
+
+    def __init__(self, message: str, *, retry: bool = True):
+        super().__init__(message)
+        self.retry = retry
 
 
 class ExtractionStopped(Exception):
@@ -194,6 +200,8 @@ class ClaudeExtractor:
         if self.temperature is not None:  # only for models that still take it
             body["temperature"] = self.temperature
         reply = self._call(body)
+        if reply.get("stop_reason") == "max_tokens":  # cut off: the JSON is incomplete, and would be again
+            raise ExtractionFailed(f"the reply was cut off at max_tokens={self.max_tokens}", retry=False)
         try:
             text = "".join(block.get("text", "") for block in reply["content"] if block.get("type") == "text")
             return parse_facts(text, self.problems)
@@ -215,6 +223,7 @@ class ClaudeExtractor:
             self.calls += 1
             request = urllib.request.Request(self.URL, data=data, method="POST", headers={
                 "x-api-key": self.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+            wait = 0.0
             try:
                 reply = json.loads(self.transport(request, self.timeout))
                 for key in self.usage:
@@ -223,11 +232,12 @@ class ClaudeExtractor:
             except urllib.error.HTTPError as err:
                 if err.code not in (408, 409, 429) and err.code < 500:
                     raise ExtractionStopped(f"HTTP {err.code} from the API, which said: {_api_error(err)}") from None
-                error = f"HTTP {err.code}: {_api_error(err)}"
+                error, wait = f"HTTP {err.code}: {_api_error(err)}", _retry_after(err)
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
                 error = f"{type(err).__name__}: {err}"
             if attempt < self.retries:
-                self.sleep(self.rng.uniform(0, min(20.0, 1.0 * 2 ** attempt)))  # full jitter
+                # Full jitter, but never sooner than the API asked (Retry-After), capped so one turn can't stall the run.
+                self.sleep(max(min(wait, 60.0), self.rng.uniform(0, min(20.0, 1.0 * 2 ** attempt))))
         raise ExtractionFailed(f"gave up after {self.retries + 1} attempts: {error}")
 
 
@@ -244,6 +254,14 @@ def same_day(fact: Fact, turn: Turn) -> Fact:
             and fact.valid_from < said:
         return replace(fact, valid_from=None)
     return fact
+
+
+def _retry_after(err: urllib.error.HTTPError) -> float:
+    """The seconds a 429 or 5xx asks us to wait (its Retry-After header), or 0 when it doesn't say."""
+    try:
+        return max(0.0, float((err.headers or {}).get("retry-after", 0) or 0))
+    except (TypeError, ValueError):  # an HTTP date instead of seconds: fall back to our own backoff
+        return 0.0
 
 
 def _api_error(err: urllib.error.HTTPError) -> str:
@@ -273,10 +291,18 @@ def parse_facts(text: str, problems: list[str] | None = None) -> list[Fact]:
 
     The reply as a whole must be {"facts": [...]}, or ValueError: that's a
     malformed reply, worth retrying. A single bad fact inside a good reply is
-    repaired rather than failing the turn, because the same prompt would only
-    produce it again: an unknown slot or a slot without a value becomes a
-    standalone fact, an unparseable date becomes "from when it was said", an
-    empty or overlong text is dropped. Each repair is noted in `problems`.
+    repaired or dropped rather than failing the turn, because the same prompt
+    would only produce it again: an unparseable date becomes "from when it was
+    said"; an empty or overlong text is dropped; and a fact given a slot that
+    isn't one of ours (or a slot with no value) is dropped. Each is noted in
+    `problems`.
+
+    That last one used to become a standalone fact instead. But the model gave
+    it a slot because it is a value that changes, and a standalone fact never
+    changes: "Lives in Atlanta" under an invented slot "city" would sit beside
+    home_city = boston for good, and the memory would contradict itself. A
+    missing fact can be learned from the next message; a wrong permanent one
+    can't be superseded.
     """
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
@@ -294,8 +320,8 @@ def parse_facts(text: str, problems: list[str] | None = None) -> list[Fact]:
         body, slot, value, since = (str(item.get(k) or "") for k in ("text", "slot", "value", "valid_from"))
         corrects = str(item.get("corrects") or "") or None
         first_error = None
-        # Most faithful first: as given; without the date; without the slot; without both.
-        for args in ((slot, value, since), (slot, value, ""), ("", "", since), ("", "", "")):
+        # Most faithful first: as given, then without the date. Never without the slot (see above).
+        for args in ((slot, value, since), (slot, value, "")):
             try:
                 facts.append(make_fact(body, args[0] or None, args[1] or None, args[2] or None, corrects))
                 break

@@ -29,8 +29,8 @@ class Transport:
         return out
 
 
-def http_error(code, body=b""):
-    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", code, "x", {}, io.BytesIO(body))
+def http_error(code, body=b"", headers=None):
+    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", code, "x", headers or {}, io.BytesIO(body))
 
 
 def claude(transport, **kw):
@@ -60,15 +60,23 @@ def test_make_fact_checks_slots_and_values():
             make_fact(*bad)
 
 
-def test_a_bad_fact_inside_a_good_reply_is_repaired_not_fatal():
+def test_a_bad_fact_inside_a_good_reply_is_repaired_or_dropped_not_fatal():
     notes = []
     facts = parse_facts('Here you go: {"facts": [{"text": "Lives in Atlanta", "slot": "home_city", "value": "Atlanta"},'
-                        ' {"text": "Grew up in Ohio", "slot": "hometown", "value": "Ohio"},'
                         ' {"text": "Starts at Stripe", "slot": "employer", "value": "Stripe", "valid_from": "soon"},'
+                        ' {"text": "Likes jazz", "valid_from": "a while"},'
                         ' {"text": ""}]}', notes)
     assert [(f.slot, f.value, f.valid_from) for f in facts] == [
-        ("home_city", "atlanta", None), ("", "grew up in ohio", None), ("employer", "stripe", None)]
-    assert len(notes) == 3
+        ("home_city", "atlanta", None), ("employer", "stripe", None), ("", "likes jazz", None)]
+    assert len(notes) == 3 and all(n.startswith(("repaired", "dropped")) for n in notes)
+
+
+def test_a_fact_with_a_slot_we_dont_have_is_dropped_not_made_permanent():
+    """Demoted to a standalone fact, "Lives in Atlanta" would never be superseded and would contradict home_city."""
+    notes = []
+    facts = parse_facts('{"facts": [{"text": "Lives in Atlanta", "slot": "city", "value": "Atlanta",'
+                        ' "valid_from": "next Tuesday"}, {"text": "Works somewhere", "slot": "employer"}]}', notes)
+    assert facts == [] and len(notes) == 2 and all(n.startswith("dropped") for n in notes)
 
 
 def test_a_correction_names_the_wrong_value_and_needs_a_slot():
@@ -110,6 +118,26 @@ def test_transient_errors_are_retried_then_succeed():
     t = Transport(http_error(529), urllib.error.URLError("timed out"), reply('{"facts": []}'))
     x = claude(t, retries=3)
     assert x.extract(TURN, [], []) == [] and x.calls == 3
+
+
+def test_a_429_waits_as_long_as_retry_after_asks_capped_at_a_minute():
+    waits = []
+    for after, expect in (("7", 7.0), ("600", 60.0)):
+        t = Transport(http_error(429, headers={"retry-after": after}), reply('{"facts": []}'))
+        ClaudeExtractor(api_key="test-key", transport=t, sleep=waits.append).extract(TURN, [], [])
+        assert waits[-1] == expect
+    t = Transport(http_error(429, headers={"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}), reply('{"facts": []}'))
+    ClaudeExtractor(api_key="test-key", transport=t, sleep=waits.append).extract(TURN, [], [])
+    assert waits[-1] <= 1.0  # a date, not seconds: our own jittered backoff
+
+
+def test_a_reply_cut_off_at_max_tokens_gives_up_on_the_turn_without_retrying():
+    cut = json.dumps({"content": [{"type": "text", "text": '{"facts": [{"text": "Lives in'}], "stop_reason": "max_tokens",
+                      "usage": {"input_tokens": 100, "output_tokens": 1024}}).encode()
+    extractor = claude(Transport(cut))
+    with pytest.raises(ExtractionFailed) as info:
+        extractor.extract(TURN, [], [])
+    assert info.value.retry is False and extractor.calls == 1 and extractor.usage["output_tokens"] == 1024
 
 
 def test_transient_errors_past_the_retries_fail_the_turn_not_the_run():
