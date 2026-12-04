@@ -241,3 +241,19 @@ def test_erase_leaves_no_trace_of_a_forgotten_turn_on_disk(engine, tmp_path):
     m.forget_turn(o, "s1", 0, erase=True)
     leftovers = [p.name for p in tmp_path.iterdir() if p.is_file() and b"zqxjv" in p.read_bytes()]
     assert leftovers == []
+
+
+def test_recall_works_past_sqlites_limit_on_bound_parameters(engine):
+    """recall once bound every valid memory's id as a parameter; SQLite allows 32,766 a statement."""
+    m, clock = build(engine, {})
+    o = engine.store.owner("u")
+    n = 32_800
+    with engine.store.transaction("test.bulk"):
+        for i in range(n):
+            text = f"Fact number {i}"
+            put = engine.store.put_in_transaction(engine.prepare(o, "memory", f"f{i}", text))
+            mid = engine.store.con.execute("INSERT INTO memories(owner_id, slot, value, document_id) VALUES (?, '', ?, ?)",
+                                           (o, text.lower(), put.document_id)).lastrowid
+            engine.store.con.execute("INSERT INTO memory_beliefs VALUES (?, ?, NULL, ?, NULL)", (mid, JAN, JAN))
+    hits = m.recall(o, "fact number 7", k=3)
+    assert len(hits) == 3 and len(m.facts(o)) == n
