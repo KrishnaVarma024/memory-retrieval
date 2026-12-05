@@ -9,7 +9,7 @@ produced by a command in this repository. The first layers reproduce published b
 reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
 below it or its own test suite before anything is built on top.
 
-**Status:** all eight phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md); Phase 8 packaged it as a Docker image with API keys and a deploy to Fly.io.
+**Status:** all eight phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md); Phase 8 packaged it as a Docker image with API keys and deployed it to Fly.io, where it passes its smoke test.
 
 ## Results at a glance
 
@@ -25,7 +25,7 @@ below it or its own test suite before anything is built on top.
 | Service at 100,000 chunks | HTTP and MCP over one process. On the MacBook (Apple M2): full search p95 160 ms with all 10 candidates reranked (target 250 ms), without the reranker 22.8 ms (target 50 ms): both met. Under 64 clients a bounded queue holds the median at 0.7 s where an unbounded one gives 1.2 s | [BENCH.md](BENCH.md) |
 | Keyword search at 100,000 chunks | 285 ms p95 reading postings from SQLite, 4.7 ms from an in-memory copy kept in step with every commit; scores identical to the last bit | [BENCH.md](BENCH.md) |
 | Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on three broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
-| Ready to deploy | A Docker image built from the lockfile and smoke-tested in CI on every pull request; API keys bound to owners on HTTP and MCP; it refuses to listen on a network without them | [phase 8](docs/design/08-production.md) |
+| Deployed | Running on Fly.io in Singapore behind API keys bound to owners; every smoke check passes from Bengaluru, warm and after a cold start (33.6 s). The image is built and smoke-tested in CI on every pull request | [phase 8](docs/design/08-production.md) |
 
 ## Architecture
 
@@ -164,7 +164,7 @@ uv run python -m memret.smoke --url http://localhost:8000 --owner me        # th
 claude mcp add --transport http memret http://localhost:8000/mcp/ --header "Authorization: Bearer $MEMRET_KEY"
 ```
 
-On Fly.io, `fly.toml` runs one 1 GB machine with a volume that stops when idle; the steps are in
+On Fly.io, `fly.toml` runs one 1 GB machine in Singapore with a volume that stops when idle; the steps are in
 [docs/design/08-production.md](docs/design/08-production.md#deploying-to-flyio).
 
 ## How it was built
@@ -765,7 +765,7 @@ On the M2:
 Full tables: [BENCH.md](BENCH.md). Write-up: [docs/design/07-service.md](docs/design/07-service.md).
 </details>
 <details>
-<summary><strong>Phase 8: Ready to deploy</strong>: a Docker image smoke-tested in CI, API keys bound to owners on HTTP and MCP, a deploy to Fly.io</summary>
+<summary><strong>Phase 8: Deployed</strong>: a Docker image smoke-tested in CI, API keys bound to owners on HTTP and MCP, running on Fly.io</summary>
 
 #### How it works
 
@@ -774,7 +774,7 @@ request ─ Authorization: Bearer <key> ─ SHA-256, compared with every stored 
         ─ /v1/admin/* needs an admin key (403) ─ the caller goes into a context variable
         ─ service: require_owner(owner) before any work (403), for HTTP routes and MCP tools alike
 image   ─ uv sync --locked (CPU torch) ─ weights baked in, loaded offline ─ user memret ─ store on /data
-deploy  ─ Fly.io: one 1 GB machine in bom, a volume, stopped when idle, started by the next request
+deploy  ─ Fly.io: one 1 GB machine in sin, a volume, stopped when idle, started by the next request
 ```
 
 - **Keys bound to owners** (`auth.py`): shown once, kept as SHA-256 in `MEMRET_KEYS`, compared with
@@ -793,9 +793,22 @@ deploy  ─ Fly.io: one 1 GB machine in bom, a volume, stopped when idle, starte
 
 #### Results
 
-The image on the build machine, from [reports/phase8/docker-build-machine.json](reports/phase8/docker-build-machine.json):
-all seven smoke checks pass; ready 7.57 s after start; search p50 45.1 ms at the client, 40.1 ms at
-the server (30 searches). The Fly.io run joins `reports/phase8/` once deployed.
+Every smoke check passes on the image here and on Fly.io, from the MacBook in Bengaluru to a machine
+in Singapore ([fly-sin.json](reports/phase8/fly-sin.json), [fly-sin-cold.json](reports/phase8/fly-sin-cold.json)):
+
+| `memret.smoke` | Build machine (2 CPUs) | Fly.io, warm | Fly.io, after it stopped |
+| --- | --- | --- | --- |
+| Ready | 7.57 s | 0.4 s | 33.6 s (one held request, then 200) |
+| Search p50 at the server | 40.1 ms | 44.1 ms | 43.2 ms |
+| Search p50 at the client | 45.1 ms | 95.8 ms | 99.0 ms |
+
+- **Auto-stop works**: idle, the machine stopped by itself and cost only its disk until the next request.
+- **The cold start is the price**: 33.6 s for the first request after idle, held by Fly's proxy until
+  the models were loaded. A client needs a timeout above that, or the machine stays on.
+- **The trip to Singapore** costs about 50 ms a request from India; Mumbai isn't offered to new
+  Fly organizations.
+- These time the service and the network, not search over a real memory: the smoke test's store holds
+  one turn, so the reranker has nothing to read. BENCH.md measures search, at 100,000 chunks.
 
 Write-up: [docs/design/08-production.md](docs/design/08-production.md).
 </details>
@@ -1001,7 +1014,7 @@ reports/phase4/    results written by the Phase 4 commands
 reports/phase5/    results written by the Phase 5 commands
 reports/phase6/    results written by the Phase 6 commands
 reports/phase7/    the load test's raw results, one JSON per machine (BENCH.md lays them out)
-reports/phase8/    smoke-test results, one JSON per deploy
+reports/phase8/    smoke-test results: the image here, and Fly.io warm and cold
 Dockerfile         the service's image; fly.toml deploys it to Fly.io
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
@@ -1043,6 +1056,8 @@ docs/pr/           pull request descriptions
   superseded; only slots change. The slot vocabulary is fixed and English.
 - LongMemEval is retrieval only, on the S version (about 50 sessions per question).
 - Dates are UTC days: "yesterday" said late at night in India can put a fact's start up to a day off.
+- Deployed on Fly.io, the first request after idle waits 33.6 s for a cold start, and from India
+  every request crosses to Singapore and back.
 - On a network the service needs API keys, which are static: rotating one means adding the new
   entry, restarting, then removing the old one. Admission is global, so one busy key can take every
   slot. One process, so one machine, owns a store: no replication, and a deploy is a short outage.
@@ -1063,4 +1078,4 @@ docs/pr/           pull request descriptions
 | 5 | SQLite store, transactional outbox, deletes, crash tests | Done |
 | 6 | Agent memory: fact extraction, deduplication, facts that change over time | Done |
 | 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | Done |
-| 8 | Production: Docker image, API keys bound to owners, CI smoke test, deploy to Fly.io | Done |
+| 8 | Production: Docker image, API keys bound to owners, CI smoke test, deployed to Fly.io | Done |

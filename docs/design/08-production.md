@@ -14,8 +14,9 @@ Phase 0 planned seven phases, so this one sets its own gate:
 3. The service runs on Fly.io over HTTPS and passes the same smoke test from
    the MacBook, with its cold start and latency recorded in `reports/phase8/`.
 
-Parts 1 and 2 are done in this phase's code and CI. Part 3 is the deploy,
-measured by `memret.smoke` once it is up.
+All three are met. Parts 1 and 2 are this phase's code and CI. Part 3 is the
+deploy at `memret-kv.fly.dev`, which passed every smoke check from the MacBook,
+warm and from a cold start (`reports/phase8/fly-sin.json`, `fly-sin-cold.json`).
 
 ## What was built
 
@@ -28,7 +29,7 @@ measured by `memret.smoke` once it is up.
 | Smaller downloads | `models.py` | Only the six files transformers loads: 214 MB instead of over 2 GB |
 | The acceptance test | `smoke.py` | Checks a running deploy from outside and times it |
 | CI | `.github/workflows/tests.yml` | Builds the image, checks it refuses to run open, smoke-tests it |
-| The deploy | `fly.toml` | One 1 GB machine in Mumbai, a volume, stopped when idle |
+| The deploy | `fly.toml` | One 1 GB machine in Singapore, a volume, stopped when idle |
 
 ## API keys
 
@@ -103,9 +104,10 @@ runtime: python:3.12-slim ─ the virtualenv + the weights, user memret (uid 100
   `download()` fetched them all before, past 2 GB on the MacBook. Now it
   fetches config, safetensors weights and tokenizer files: 214 MB for both
   models.
-- **Size.** `docker image ls` reports about 2.3 GB, most of it torch. A
-  smaller image would mean ONNX Runtime instead of torch, which changes the
-  numbers Phases 2 to 7 measured, so it is left for later.
+- **Size.** Unpacked, `docker image ls` reports about 2.3 GB, most of it
+  torch; compressed, as `fly deploy` pushed it, 478 MB. A smaller image would
+  mean ONNX Runtime instead of torch, which changes the numbers Phases 2 to 7
+  measured, so it is left for later.
 
 ## Deploying to Fly.io
 
@@ -115,25 +117,49 @@ smallest plan above 512 MB is 2 GB at $25 a month. Fly bills a 1 GB
 shared-CPU machine at about $6.70 a month if it never stops, and only for the
 time it runs if it auto-stops. Volumes cost $0.15 per GB a month.
 
+**Singapore, not Mumbai.** Mumbai (`bom`) is the closest region to Bengaluru,
+but Fly doesn't offer it to new organizations: creating the volume there failed
+with "region bom not found", and `fly platform regions` doesn't list it. The
+nearest region it does list is Singapore (`sin`). The cost is the distance:
+every request crosses to Singapore and back, about 50 ms at the median (the
+smoke test's client time minus its server time, below).
+
 **One machine, on purpose.** SQLite has one writer, and a Fly volume belongs
 to one machine. Two machines would be two separate memories. `fly deploy
 --ha=false` keeps it at one. High availability would need replication: a
 different design (LiteFS, or a server database).
 
 **Stopped when idle.** `auto_stop_machines = "stop"` stops the machine after a
-while without traffic. The next request starts it. Phase 7's readiness design
-is what makes this safe: the server listens at once and answers 503 with
-`Retry-After` until the models are loaded. A client that honours
-`Retry-After` (the smoke test does) waits through the start instead of
-failing. The cost: the first request after idle waits for a cold start, which
-`memret.smoke` measures.
+while without traffic, and the next request starts it. It works: after the warm
+smoke run, the machine stopped by itself, and was found stopped 12 minutes
+later. While it is stopped it costs only its disk.
+
+**The cold start: 33.6 seconds.** The first request after the stop came back
+after 33.6 s, and it came back 200. The service's own 503 `not_ready` answers
+never reached the client: Fly's proxy evidently held the request until the
+machine passed its health check (`/health`, which says 200 only once the
+models are loaded). Locally the same image is ready in 7.6 s on 2 CPUs. On
+one shared CPU it boots, imports torch, loads both models and fits the
+reranker's cost model, most likely the bulk of the difference (not measured
+stage by stage).
+
+So a client must allow about 35 s for its first call after idle. One with a
+shorter timeout fails it, and its retry finds a warm service. The two fixes,
+neither tried here: `min_machines_running = 1` keeps the machine always on
+(about $6.70 a month); or `auto_stop_machines = "suspend"`, which keeps the
+machine's memory, models loaded, instead of stopping it. Fly's documentation
+gives a few hundred milliseconds to resume a suspended machine, against two
+seconds or more to start a stopped one (before the app's own start), and lists
+requirements for suspend that haven't been checked here.
 
 **TLS.** `force_https` terminates TLS at Fly's edge. Inside Fly's network the
 app speaks HTTP on port 8000.
 
 **Snapshots and forgetting.** Fly snapshots volumes daily, and a snapshot holds
-whatever the store held that day, forgotten text included. `fly.toml` keeps
-them two days, so a forget is gone from every copy Fly keeps two days later.
+whatever the store held that day, forgotten text included. They are kept two
+days (`snapshot_retention` in `fly.toml` for a volume the deploy creates,
+`--snapshot-retention 2` for one made by hand), so a forget is gone from every
+copy Fly keeps two days later.
 This is the same trade-off as Phase 7's backups, made explicit.
 
 **The steps** (run on the MacBook; the key never goes into a chat or a file
@@ -142,16 +168,16 @@ in the repo):
 ```bash
 brew install flyctl && fly auth signup             # or: fly auth login
 fly apps create <your-app-name>                    # and set `app` in fly.toml to that name
-fly volumes create memret_data --region bom --size 1
-uv run python -m memret.auth new --name laptop --owner kv --into keys.json   # prints your key once
+fly volumes create memret_data --region sin --size 1 --snapshot-retention 2
+export MEMRET_KEY="$(uv run python -m memret.auth new --name laptop --owner kv --into keys.json)"
+printf %s "$MEMRET_KEY" | pbcopy                   # the key never shows on screen: paste it into a password manager
 fly secrets set MEMRET_KEYS="$(cat keys.json)"
 fly deploy --ha=false
-export MEMRET_KEY=<the key it printed>             # in your shell only
-uv run python -m memret.smoke --url https://<your-app-name>.fly.dev --owner kv --out reports/phase8/fly-bom.json
+uv run python -m memret.smoke --url https://<your-app-name>.fly.dev --owner kv --out reports/phase8/fly-sin.json
 ```
 
 To measure a cold start, leave the app idle until `fly machine list` shows it
-stopped, then run the smoke test again.
+stopped, then run the smoke test again (`--out reports/phase8/fly-sin-cold.json`).
 
 ## Results
 
@@ -167,9 +193,27 @@ machine (2 CPUs), smoke-tested from the same machine:
 | Search, 30 in a row, at the client | p50 45.1 ms, p95 52.1 ms |
 | Same searches, at the server | p50 40.1 ms, p95 47.1 ms |
 
-The deployed numbers come from the smoke test against Fly once it is up
-(`reports/phase8/fly-bom.json`): a warm run, and a cold one after the machine
-has stopped.
+On Fly.io, from the MacBook in Bengaluru to the machine in Singapore
+(`reports/phase8/fly-sin.json` and `fly-sin-cold.json`). Every check passed in
+both runs.
+
+| | Warm | Cold (the machine had stopped) |
+| --- | --- | --- |
+| First answer | 0.4 s, a 200 | 33.6 s, a 200 |
+| Search at the client, p50 / p95 | 95.8 ms / 168.6 ms | 99.0 ms / 102.4 ms |
+| Search at the server, p50 / p95 | 44.1 ms / 45.5 ms | 43.2 ms / 45.6 ms |
+| Remember a turn, at the client | 112 ms | 114 ms |
+| Forget with erase, at the client | 54.8 ms | 60.8 ms |
+
+The server takes the same time on one shared CPU in Singapore as the image did
+on 2 CPUs here; the rest of what the client sees is the trip to Singapore and
+back.
+
+**What these numbers are not.** The smoke test's store holds one turn, the one
+it remembers, so search has a single candidate and the reranker reads nothing
+(`search_mean_reranked` is 0.0 in all three files). They time the service's
+path, the network and the deploy, not search over a real memory: BENCH.md
+does that, at 100,000 chunks.
 
 ## Decisions
 
@@ -192,6 +236,10 @@ has stopped.
   Per-key limits would come next.
 - `/health` is open to anyone, so the platform's checks need no key. It
   shows the service's state, models and request counts, never an owner's data.
-- The image is about 2.3 GB, mostly torch.
+- The image is about 2.3 GB unpacked (478 MB compressed), mostly torch.
+- The first request after idle waits 33.6 s; a client with a shorter timeout
+  fails it.
+- From India every request crosses to Singapore and back, about 50 ms.
+- The smoke test's store holds one turn, so it never exercises the reranker.
 - A shared-CPU machine's latency varies with its neighbours; the Fly numbers
-  are one run's.
+  are two runs'.
