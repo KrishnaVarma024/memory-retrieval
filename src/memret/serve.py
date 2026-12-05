@@ -4,8 +4,13 @@
     uv run python -m memret.serve --home ~/.memret            # HTTP on 127.0.0.1:8000, MCP at /mcp/
     uv run python -m memret.serve --home ~/.memret --stdio    # MCP over stdio, for agents that launch servers
 
-It listens on 127.0.0.1 only and has no authentication: it is a local service
-for one machine's agents. Nothing leaves the machine unless --extract is
+By default it listens on 127.0.0.1 and checks no keys: a local service for one
+machine's agents. To serve a network, give it API keys (MEMRET_KEYS, see
+auth.py) and a --host: it refuses any address but loopback without keys.
+
+    MEMRET_KEYS="$(cat keys.json)" uv run python -m memret.serve --home /data --host 0.0.0.0
+
+Nothing leaves the machine unless --extract is
 given, which sends user turns to the Claude API to mine facts from them
 (ANTHROPIC_API_KEY must be set). One process per store: a second one on the
 same --home is refused by the store's lock.
@@ -17,6 +22,7 @@ status, total time and per-stage timings.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 import sys
@@ -47,6 +53,14 @@ def main() -> None:
         return
     if args.home is None:
         p.error("--home is required")
+    from .auth import Keys
+    try:
+        keys = Keys.from_env()
+    except ValueError as err:
+        p.error(str(err))
+    if not args.stdio and keys is None and not _loopback(args.host):
+        p.error(f"refusing to listen on {args.host} without API keys: anyone who can reach it could read and "
+                f"forget every owner's memory. Make a key with `python -m memret.auth new` and set MEMRET_KEYS")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before any Hugging Face import: no hub checks at all
 
     handler = logging.FileHandler(args.log_file) if args.log_file else logging.StreamHandler(sys.stderr)
@@ -84,7 +98,18 @@ def main() -> None:
     import uvicorn
 
     from .api import create_app
-    uvicorn.run(create_app(service), host=args.host, port=args.port, log_level="warning", workers=1)
+    if keys is not None:
+        logging.getLogger("memret.service").info("checking API keys: %d accepted", len(keys))
+    uvicorn.run(create_app(service, keys=keys), host=args.host, port=args.port, log_level="warning", workers=1)
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 if __name__ == "__main__":

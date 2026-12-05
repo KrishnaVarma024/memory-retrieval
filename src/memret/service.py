@@ -46,7 +46,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from . import pipeline
+from . import auth, pipeline
 from .embed import ModelSpec
 from .engine import Engine, word_chunker
 from .extract import ExtractionFailed, ExtractionStopped, Extractor, Turn, iso_time
@@ -274,6 +274,7 @@ class Service:
 
     async def ingest(self, owner: str, source: str, external_id: str, text: str, *, trace: Trace | None = None) -> dict:
         """Store a document (chunked by words, embedded, indexed). Same text again: 'unchanged'."""
+        auth.require_owner(owner)
         if source not in ("file", "corpus"):
             raise Invalid(f"source must be 'file' or 'corpus' here, not {source!r}: chat turns go through remember")
         trace = trace or Trace()
@@ -311,6 +312,7 @@ class Service:
     async def remember(self, owner: str, session_id: str, position: int, role: str, text: str, occurred_at: str,
                        *, trace: Trace | None = None) -> dict:
         """Store a chat turn; a user turn is queued for fact extraction. The same turn again: 'unchanged'."""
+        auth.require_owner(owner)
         trace = trace or Trace()
         turn = Turn(session_id, position, role, text, iso_time(occurred_at))
         async with self._request("remember", trace) as deadline:
@@ -370,6 +372,7 @@ class Service:
         """Delete, then (erase) push the deleted bytes out of every file: the vector index file is saved without
         them and the write-ahead log is folded in and truncated. The delete is what search sees and it
         commits first; if the log can't be truncated now (a backup is reading it), maintenance retries."""
+        auth.require_owner(owner)
         trace = trace or Trace()
         async with self._request(kind, trace) as deadline:
             def run():
@@ -395,6 +398,7 @@ class Service:
                      since: str | None = None, until: str | None = None, rerank: bool = True,
                      budget_ms: float | None = None, trace: Trace | None = None) -> dict:
         """Hybrid search over an owner's documents and chat turns, reranked within the budget, every result explained."""
+        auth.require_owner(owner)
         trace = trace or Trace()
         timings = trace.timings_ms
         t0 = time.perf_counter()
@@ -480,6 +484,7 @@ class Service:
     async def recall(self, owner: str, query: str, *, k: int = 10, as_of: str | None = None,
                      known_at: str | None = None, trace: Trace | None = None) -> dict:
         """Search the facts true at `as_of` as known at `known_at`: a superseded value can't come back."""
+        auth.require_owner(owner)
         trace = trace or Trace()
         timings = trace.timings_ms
         t0 = time.perf_counter()
@@ -512,6 +517,7 @@ class Service:
 
     async def facts(self, owner: str, *, as_of: str | None = None, known_at: str | None = None,
                     trace: Trace | None = None) -> dict:
+        auth.require_owner(owner)
         trace = trace or Trace()
         async with self._request("facts", trace) as deadline:
             def run():
@@ -521,6 +527,7 @@ class Service:
         return {"facts": [_view(v) for v in views]}
 
     async def history(self, owner: str, slot: str, *, known_at: str | None = None, trace: Trace | None = None) -> dict:
+        auth.require_owner(owner)
         trace = trace or Trace()
         async with self._request("history", trace) as deadline:
             def run():
@@ -567,6 +574,7 @@ class Service:
 
     async def begin_migration(self, name: str, *, batch: int = 64) -> dict:
         """Start backfilling vectors of the model called `name`; search keeps using the active one."""
+        auth.require_admin()
         from .migrate import Migration
         if self.state != "ready":
             raise NotReady(f"the service is {self.state}")
@@ -590,6 +598,7 @@ class Service:
     async def rollback_migration(self) -> dict:
         """Back to the model that was active before the switch: its vectors were kept, so only the chunks
         written since need embedding. Then switches, as a migration of its own."""
+        auth.require_admin()
         from .migrate import Migration, NotReadyToSwitch
         done = self._migration()
         if done.state != "switched":
@@ -648,6 +657,7 @@ class Service:
 
     async def backup(self, dest: Path) -> dict:
         """An online backup of the database, consistent as of one moment, taken while requests are served."""
+        auth.require_admin()
         from .backup import backup_database
         if self.state != "ready":
             raise NotReady(f"the service is {self.state}")
