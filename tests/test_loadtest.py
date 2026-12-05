@@ -68,5 +68,6 @@ def test_bench_md_says_met_or_missed_from_the_numbers_alone(tmp_path):
     assert len(targets) == 2
     full, plain = targets
     assert full.count("**met**") == 1 and full.count("**missed**") == 1 and "p95 180 ms" in full
+    assert "read 9.5 of 10" in full and "cut it short" not in full
     assert plain.count("**met**") == 1 and "p95 40.0 ms" in plain
     assert "## Apple M2 Pro (Darwin)" in text and "## Some Linux box (Darwin)" in text

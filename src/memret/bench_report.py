@@ -47,7 +47,13 @@ def write_bench(paths: list[Path], out: Path) -> None:
             mode = "rerank_within_budget" if key == "search_full" else "no_rerank"
             inproc = r["pipeline"][mode]["stages"]["total_ms"]["p95"]
             verdict = "**met**" if p95 < target else "**missed**"
-            cells.append(f"p95 {_f(p95, ' ms')} over HTTP, {_f(inproc, ' ms')} in-process: {verdict}")
+            cell = f"p95 {_f(p95, ' ms')} over HTTP, {_f(inproc, ' ms')} in-process: {verdict}"
+            if key == "search_full":  # a budget met by skipping the reranker isn't the same result
+                read = r["pipeline"][mode]["mean_reranked"]
+                cell += f"; the reranker read {read:.1f} of 10 candidates a query"
+                if read < 9.5:
+                    cell += " (the budget cut it short: see below)"
+            cells.append(cell)
         lines.append(f"| {label}: p95 under {target:.0f} ms at {runs[0]['corpus']['chunks']:,} chunks | "
                      + " | ".join(cells) + " |")
     for r in runs:

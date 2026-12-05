@@ -30,8 +30,12 @@ _WARM_DOCS = [" ".join(["the team agreed to move the release and keep the rollba
 
 class LocalModels:
     def __init__(self, spec: ModelSpec = BGE_SMALL, reranker: RerankerSpec | None = MINILM_L6,
-                 rerank: RerankConfig = SHIPPED_RERANK, *, threads: int | None = None, offline: bool = True):
+                 rerank: RerankConfig = SHIPPED_RERANK, *, threads: int | None = None, offline: bool = True,
+                 rerank_batch: int = 5):
+        """rerank_batch: pairs per forward pass. The budget is checked before each batch, so with batches of
+        5 out of 10 candidates a machine that can afford half reranks the top 5 instead of nothing."""
         self.spec, self.reranker_spec, self.rerank, self.threads, self.offline = spec, reranker, rerank, threads, offline
+        self.rerank_batch = rerank_batch
         self.embedder = None
         self.encoder = None
         self.cost: CostModel | None = None
@@ -50,7 +54,7 @@ class LocalModels:
         self.embedder = Embedder(self.spec, threads=self.threads)
         self.embed(["warm up"])
         if self.reranker_spec is not None:
-            self.encoder = CrossEncoder(self.reranker_spec, self.rerank.max_length)
+            self.encoder = CrossEncoder(self.reranker_spec, self.rerank.max_length, batch_size=self.rerank_batch)
             pairs = [(_WARM_QUERY, d) for d in _WARM_DOCS] * 2
             self.cost = fit_cost_model(self.encoder, pairs)  # warms the reranker too
 
