@@ -70,6 +70,7 @@ import numpy as np
 
 from . import crashpoints
 from .embed import ModelSpec
+from .postings import Postings
 from .text import DEFAULT, Analyzer
 
 SCHEMA_VERSION = 3
@@ -257,6 +258,19 @@ class CheckpointBlocked(Exception):
     """The write-ahead log couldn't be folded in and truncated: another connection is reading it."""
 
 
+class ModelMismatch(Exception):
+    """The store is opened with an embedding model that isn't its active one.
+
+    Its vectors are another model's: searching them with this model's query
+    vectors compares two different spaces. (Before Phase 7 this silently
+    registered a second active model, and search ran over only the chunks
+    written since.) Open it with its active model, or migrate (migrate.py)."""
+
+
+class ModelChanged(Exception):
+    """A document was embedded with a model that is no longer the active one (a switch happened meanwhile)."""
+
+
 def content_hash(text: str) -> str:
     """Identity of a text: the same characters, in any Unicode normal form, hash the same."""
     return hashlib.sha256(unicodedata.normalize("NFC", text).encode("utf-8")).hexdigest()
@@ -301,6 +315,7 @@ class StoredChunk:
     end_char: int
     text: str
     external_id: str
+    source: str = ""  # the document's source: 'file', 'chat', 'memory' or 'corpus'
 
 
 @dataclass(frozen=True)
@@ -321,13 +336,15 @@ class NewDocument:
     text: str
     spans: Sequence[tuple[int, int]]
     vectors: np.ndarray
+    fingerprint: str | None = None  # the model the vectors came from; checked against the active one if given
 
 
 class Store:
     """The SQLite database behind the memory framework. One connection, one thread."""
 
     def __init__(self, path: str | Path, model: ModelSpec, *, analyzer: Analyzer = DEFAULT,
-                 synchronous: str = "FULL", secure_delete: bool = True, fullfsync: bool | None = None):
+                 synchronous: str = "FULL", secure_delete: bool = True, fullfsync: bool | None = None,
+                 postings_in_memory: bool = False):
         """fullfsync: on macOS, plain fsync() leaves the write in the drive's cache, where a power cut
         loses it; F_FULLFSYNC flushes the cache too. Default: on whenever synchronous is FULL or EXTRA.
         Elsewhere SQLite ignores it."""
@@ -350,8 +367,12 @@ class Store:
         self._txn_terms: dict[str, int] = {}  # terms this transaction inserted or looked up
         self._txn_dropped: set[str] = set()  # terms this transaction deleted
         self._term_ids: dict[str, int] = {}  # committed term -> id, filled lazily
+        self._txn_postings: tuple[list, list, list, list] = ([], [], [], [])  # added, removed, chunks in, chunks out
+        self._mem: Postings | None = None
+        self._writing = False  # a write transaction is open: its changes aren't in the in-memory copy yet
         self._migrate()
         self.model_id = self._register_model(model)
+        self._mem = Postings(self.con) if postings_in_memory else None  # postings.py: derived, never ahead
 
     def close(self) -> None:
         self.con.close()
@@ -382,16 +403,114 @@ class Store:
                 self.con.execute(statement)
 
     def _register_model(self, model: ModelSpec) -> int:
-        row = self.con.execute("SELECT id, dim FROM embedding_models WHERE name = ? AND revision = ?",
-                               (model.fingerprint, model.revision)).fetchone()
-        if row is not None:
+        """This model's id, if it is the store's active model; a new store makes it the active one."""
+        active = self.con.execute("SELECT id, name, dim FROM embedding_models WHERE status = 'active'").fetchone()
+        if active is None:  # a new store
+            with self._write():
+                cur = self.con.execute(
+                    "INSERT INTO embedding_models(name, revision, dim, status) VALUES (?, ?, ?, 'active') "
+                    "ON CONFLICT(name, revision) DO UPDATE SET status = 'active' RETURNING id",
+                    (model.fingerprint, model.revision, model.dim))
+                return cur.fetchone()[0]
+        if active[1] != model.fingerprint:
+            raise ModelMismatch(f"{self.path}: its active embedding model is {active[1]}, not {model.fingerprint}; "
+                                "open it with that model, or migrate to this one")
+        if active[2] != model.dim:
+            raise ValueError(f"{model.fingerprint} is registered with dim {active[2]}, not {model.dim}")
+        return active[0]
+
+    # ----- embedding models: what a migration needs (migrate.py) -----------------------------------
+
+    def embedding_models(self) -> list[dict]:
+        return [dict(zip(("id", "name", "revision", "dim", "status"), r)) for r in self.con.execute(
+            "SELECT id, name, revision, dim, status FROM embedding_models ORDER BY id")]
+
+    def register_model(self, model: ModelSpec) -> int:
+        """A model to backfill: written, not yet searched. Registering it again (or a retired one) is fine."""
+        with self._write("store.register_model"):
+            row = self.con.execute("SELECT id, dim, status FROM embedding_models WHERE name = ? AND revision = ?",
+                                   (model.fingerprint, model.revision)).fetchone()
+            if row is None:
+                return self.con.execute("INSERT INTO embedding_models(name, revision, dim, status) "
+                                        "VALUES (?, ?, ?, 'backfilling')",
+                                        (model.fingerprint, model.revision, model.dim)).lastrowid
             if row[1] != model.dim:
                 raise ValueError(f"{model.fingerprint} is registered with dim {row[1]}, not {model.dim}")
+            if row[2] == "retired":
+                self.con.execute("UPDATE embedding_models SET status = 'backfilling' WHERE id = ?", (row[0],))
             return row[0]
-        with self._write():
-            cur = self.con.execute("INSERT INTO embedding_models(name, revision, dim, status) VALUES (?, ?, ?, 'active')",
-                                   (model.fingerprint, model.revision, model.dim))
-        return cur.lastrowid
+
+    _MISSING = ("FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunk_embeddings e "
+                "WHERE e.chunk_id = c.id AND e.model_id = ?)")
+
+    def missing_embeddings(self, model_id: int, limit: int) -> list[tuple[int, str]]:
+        """(chunk id, text) of chunks that have no vector from this model yet, oldest first."""
+        return self.con.execute(f"SELECT c.id, c.text {self._MISSING} ORDER BY c.id LIMIT ?", (model_id, limit)).fetchall()
+
+    def count_missing(self, model_id: int) -> int:
+        return self.con.execute(f"SELECT count(*) {self._MISSING}", (model_id,)).fetchone()[0]
+
+    def add_embeddings(self, model: ModelSpec, model_id: int, items: Sequence[tuple[int, str, np.ndarray]]) -> int:
+        """Store another model's vectors for existing chunks, in one transaction. Chunks deleted since they
+        were read, or that got a vector meanwhile, are skipped. Returns how many were added."""
+        added = 0
+        with self._write("store.add_embeddings"):
+            for chunk_id, text, vector in items:
+                vector = np.asarray(vector, dtype=np.float32)
+                if vector.shape != (model.dim,):
+                    raise ValueError(f"need a {model.dim}-d vector, got {vector.shape}")
+                if self.con.execute("SELECT 1 FROM chunks WHERE id = ? AND text = ?", (chunk_id, text)).fetchone() is None:
+                    continue
+                if self.con.execute("SELECT 1 FROM chunk_embeddings WHERE chunk_id = ? AND model_id = ?",
+                                    (chunk_id, model_id)).fetchone() is not None:
+                    continue
+                key = cache_key(model.fingerprint, text)
+                self.con.execute("INSERT INTO embedding_cache(key, model_id, vector, ref_count) VALUES (?, ?, ?, 1) "
+                                 "ON CONFLICT(key) DO UPDATE SET ref_count = ref_count + 1",
+                                 (key, model_id, vector.tobytes()))
+                self.con.execute("INSERT INTO chunk_embeddings(chunk_id, model_id, cache_key) VALUES (?, ?, ?)",
+                                 (chunk_id, model_id, key))
+                added += 1
+        return added
+
+    def set_active(self, model: ModelSpec) -> ModelSpec:
+        """Make `model` (registered, every chunk embedded) the one search uses, in one transaction. The previous
+        active model goes back to 'backfilling': its vectors are kept, so switching back needs only the
+        chunks written since. Returns the previous model's spec as this store knew it."""
+        with self._write("store.set_active"):
+            row = self.con.execute("SELECT id FROM embedding_models WHERE name = ? AND revision = ?",
+                                   (model.fingerprint, model.revision)).fetchone()
+            if row is None:
+                raise ValueError(f"{model.fingerprint} isn't registered")
+            missing = self.count_missing(row[0])
+            if missing:
+                raise ValueError(f"{missing} chunks have no {model.fingerprint} vector yet")
+            self.con.execute("UPDATE embedding_models SET status = 'backfilling' WHERE status = 'active'")
+            self.con.execute("UPDATE embedding_models SET status = 'active' WHERE id = ?", (row[0],))
+        previous, self.model, self.model_id = self.model, model, row[0]
+        return previous
+
+    def retire_model(self, model_id: int, batch: int = 2000) -> int:
+        """Delete a non-active model's vectors, `batch` chunks per transaction, then mark it retired.
+        Shared cache rows lose one reference each and go when the last one does. Returns vectors deleted."""
+        if model_id == self.model_id:
+            raise ValueError("the active model can't be retired")
+        deleted = 0
+        while True:
+            with self._write("store.retire_model"):
+                rows = self.con.execute("SELECT chunk_id, cache_key FROM chunk_embeddings WHERE model_id = ? LIMIT ?",
+                                        (model_id, batch)).fetchall()
+                for chunk_id, key in rows:
+                    self.con.execute("DELETE FROM chunk_embeddings WHERE chunk_id = ? AND model_id = ?",
+                                     (chunk_id, model_id))
+                    left = self.con.execute("UPDATE embedding_cache SET ref_count = ref_count - 1 WHERE key = ? "
+                                            "AND ref_count > 1 RETURNING ref_count", (key,)).fetchone()
+                    if left is None:
+                        self.con.execute("DELETE FROM embedding_cache WHERE key = ?", (key,))
+                if not rows:
+                    self.con.execute("UPDATE embedding_models SET status = 'retired' WHERE id = ?", (model_id,))
+                    return deleted
+            deleted += len(rows)
 
     # ----- transactions ---------------------------------------------------------------------------
 
@@ -401,10 +520,11 @@ class Store:
         if self._in_txn:
             raise RuntimeError("transactions don't nest")
         self.con.execute("BEGIN IMMEDIATE")
-        self._in_txn = True
+        self._in_txn = self._writing = True
         added: dict[str, int] = {}
         removed: set[str] = set()
         self._txn_terms, self._txn_dropped = added, removed
+        postings = self._txn_postings = ([], [], [], [])
         try:
             yield
             if crash_label:
@@ -415,12 +535,18 @@ class Store:
                 self.con.execute("ROLLBACK")
             raise
         finally:
-            self._in_txn = False
+            self._in_txn = self._writing = False
             self._txn_terms, self._txn_dropped = {}, set()
+            self._txn_postings = ([], [], [], [])
         # Only now are the term ids real: a rolled-back transaction's new terms never existed.
         self._term_ids.update(added)
         for term in removed:
             self._term_ids.pop(term, None)
+        if self._mem is not None and any(postings):  # and only now does the in-memory copy change
+            try:
+                self._mem.apply(*postings)
+            except Exception:  # noqa: BLE001 - a copy we can't trust is dropped: SQLite answers, slower
+                self._mem = None
         if crash_label:
             crashpoints.hit(f"{crash_label}.committed")
 
@@ -470,6 +596,12 @@ class Store:
             cur = self.con.execute("INSERT INTO owners(external_id, created_at) VALUES (?, ?)", (external_id, _now()))
         return cur.lastrowid
 
+    def owner_id(self, external_id: str) -> int | None:
+        """The owner's id, or None if it has never stored anything. Unlike owner(), never creates one:
+        a read must not write, and a search for a stranger must not make them exist."""
+        row = self.con.execute("SELECT id FROM owners WHERE external_id = ?", (external_id,)).fetchone()
+        return None if row is None else row[0]
+
     def put_document(self, doc: NewDocument) -> PutResult:
         """Store one document in one transaction. Same text again: nothing changes. New text: replaced atomically."""
         return self.put_documents([doc])[0]
@@ -490,6 +622,8 @@ class Store:
             raise ValueError(f"unknown source {doc.source!r}; choose from {SOURCES}")
         if not doc.spans:
             raise ValueError("a document needs at least one chunk")
+        if doc.fingerprint is not None and doc.fingerprint != self.model.fingerprint:
+            raise ModelChanged(f"embedded with {doc.fingerprint}, but the active model is now {self.model.fingerprint}")
         if np.shape(doc.vectors) != (len(doc.spans), self.model.dim):
             raise ValueError(f"need one {self.model.dim}-d vector per chunk, got {np.shape(doc.vectors)}")
         for a, b in doc.spans:
@@ -577,6 +711,9 @@ class Store:
             self.con.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(term_ids[t],) for t in counts if t not in new])
             self.con.executemany("INSERT INTO postings(term_id, chunk_id, tf, n_terms) VALUES (?, ?, ?, ?)",
                                  [(term_ids[t], chunk_id, tf, len(terms)) for t, tf in counts.items()])
+            if self._mem is not None:
+                self._txn_postings[0].extend((term_ids[t], chunk_id, tf) for t, tf in counts.items())
+                self._txn_postings[2].append((chunk_id, doc.owner_id, len(terms)))
             nonempty += bool(terms)
             total += len(terms)
             key = cache_key(self.model.fingerprint, text)
@@ -618,7 +755,11 @@ class Store:
             return []
         ids = [r[0] for r in rows]
         marks = ",".join("?" * len(ids))
-        term_ids = [r[0] for r in self.con.execute(f"SELECT term_id FROM postings WHERE chunk_id IN ({marks})", ids)]
+        pairs = self.con.execute(f"SELECT term_id, chunk_id FROM postings WHERE chunk_id IN ({marks})", ids).fetchall()
+        term_ids = [t for t, _ in pairs]
+        if self._mem is not None:
+            self._txn_postings[1].extend(pairs)
+            self._txn_postings[3].extend(ids)
         self.con.execute(f"DELETE FROM postings WHERE chunk_id IN ({marks})", ids)
         for term_id, n in Counter(term_ids).items():
             left = self.con.execute("UPDATE terms SET df = df - ? WHERE id = ? AND df > ? RETURNING df", (n, term_id, n)).fetchone()
@@ -681,20 +822,49 @@ class Store:
                 row = self.con.execute("SELECT id, df FROM terms WHERE term = ?", (term,)).fetchone()
                 if row is None:
                     continue
-                post = self.con.execute("SELECT chunk_id, tf, n_terms FROM postings WHERE term_id = ? ORDER BY chunk_id",
-                                        (row[0],)).fetchall()
-                flat = np.fromiter(chain.from_iterable(post), dtype=np.int64, count=3 * len(post)).reshape(-1, 3)
-                tf, dl = flat[:, 1].astype(np.float64), flat[:, 2].astype(np.float64)
+                if self._mem is not None and not self._writing:  # the same rows, from the in-memory copy
+                    chunk_ids, tf_i, dl_i = self._mem.postings(row[0])
+                else:
+                    post = self.con.execute("SELECT chunk_id, tf, n_terms FROM postings WHERE term_id = ? "
+                                            "ORDER BY chunk_id", (row[0],)).fetchall()
+                    flat = np.fromiter(chain.from_iterable(post), dtype=np.int64, count=3 * len(post)).reshape(-1, 3)
+                    chunk_ids, tf_i, dl_i = flat[:, 0], flat[:, 1], flat[:, 2]
+                tf, dl = tf_i.astype(np.float64), dl_i.astype(np.float64)
                 idf = np.log1p((n - row[1] + 0.5) / (row[1] + 0.5))
                 weights = idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avg_len))
-                parts.append((flat[:, 0], qtf * weights))
+                parts.append((chunk_ids, qtf * weights))
         if not parts:
             return np.empty(0, dtype=np.int64), np.empty(0)
+        if self._mem is not None and not self._writing:
+            # Chunk ids are small dense integers, so accumulate into an array indexed by id: no sort to find
+            # the union (np.unique over every posting was most of a query's time at 100,000 chunks). Each
+            # chunk still starts at 0.0 and gets each term's weight in the same order: the same bits.
+            size = len(self._mem.owner)
+            dense = np.zeros(size)
+            hit = np.zeros(size, dtype=bool)
+            for chunk_ids, w in parts:
+                dense[chunk_ids] += w
+                hit[chunk_ids] = True
+            ids = np.flatnonzero(hit)
+            return ids, dense[ids]
         ids = np.unique(np.concatenate([p[0] for p in parts]))
         scores = np.zeros(len(ids))
         for chunk_ids, w in parts:  # a term names each chunk once, so this += never loses an update
             scores[np.searchsorted(ids, chunk_ids)] += w
         return ids, scores
+
+    def live_mask(self, chunk_ids: np.ndarray, owner_id: int | None = None) -> np.ndarray:
+        """For each chunk id, whether it exists (and belongs to owner_id, if given). Vectorised when the
+        postings are in memory: one comparison instead of a query per 500 ids."""
+        if self._mem is not None and not self._writing:
+            return self._mem.live_mask(chunk_ids, owner_id)
+        ids = np.asarray(chunk_ids, dtype=np.int64)
+        return np.isin(ids, np.fromiter(self.live(ids.tolist(), owner_id), dtype=np.int64)) if len(ids) \
+            else np.zeros(0, dtype=bool)
+
+    def postings_problems(self) -> list[str]:
+        """How the in-memory postings differ from SQLite's ([] if equal, or if they aren't kept in memory)."""
+        return [] if self._mem is None else self._mem.check(self.con)
 
     def live(self, chunk_ids: Sequence[int], owner_id: int | None = None) -> set[int]:
         """Which of these chunks still exist (and belong to owner_id, if given)."""
@@ -717,23 +887,25 @@ class Store:
         for start in range(0, len(ids), 500):
             part = ids[start:start + 500]
             for row in self.con.execute(
-                    "SELECT c.id, c.document_id, c.owner_id, c.ordinal, c.start_char, c.end_char, c.text, d.external_id "
+                    "SELECT c.id, c.document_id, c.owner_id, c.ordinal, c.start_char, c.end_char, c.text, d.external_id, d.source "
                     f"FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id IN ({','.join('?' * len(part))})", part):
                 out[row[0]] = StoredChunk(*row)
         return out
 
-    def vectors(self, chunk_ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-        """(ids, vectors) for those of these chunks that still exist, in id order."""
+    def vectors(self, chunk_ids: Sequence[int], model_id: int | None = None, dim: int | None = None
+                ) -> tuple[np.ndarray, np.ndarray]:
+        """(ids, vectors) for those of these chunks that still exist, in id order. Another model's: model_id."""
+        model_id, dim = (self.model_id, self.model.dim) if model_id is None else (model_id, dim)
         found: dict[int, np.ndarray] = {}
         ids = list(chunk_ids)
         for start in range(0, len(ids), 500):
             part = ids[start:start + 500]
             for chunk_id, blob in self.con.execute(
                     "SELECT ce.chunk_id, ec.vector FROM chunk_embeddings ce JOIN embedding_cache ec ON ec.key = ce.cache_key "
-                    f"WHERE ce.model_id = ? AND ce.chunk_id IN ({','.join('?' * len(part))})", [self.model_id, *part]):
+                    f"WHERE ce.model_id = ? AND ce.chunk_id IN ({','.join('?' * len(part))})", [model_id, *part]):
                 found[chunk_id] = np.frombuffer(blob, dtype=np.float32)
         order = sorted(found)
-        mat = np.vstack([found[i] for i in order]) if order else np.empty((0, self.model.dim), dtype=np.float32)
+        mat = np.vstack([found[i] for i in order]) if order else np.empty((0, dim), dtype=np.float32)
         return np.array(order, dtype=np.int64), mat
 
     def snapshot_vectors(self) -> tuple[np.ndarray, np.ndarray, int, str]:

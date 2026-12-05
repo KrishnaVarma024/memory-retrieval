@@ -78,6 +78,17 @@ class ExtractRun:
 
 
 @dataclass(frozen=True)
+class ExtractJob:
+    """One queued turn, with the context and known slots the extractor reads (Memory.due)."""
+    turn_id: int
+    attempts: int
+    owner_id: int
+    turn: Turn
+    context: tuple[Turn, ...]
+    known: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class MemoryView:
     id: int
     slot: str  # '' for a standalone fact
@@ -142,8 +153,13 @@ class Memory:
 
     # ----- writes ---------------------------------------------------------------------------------
 
-    def remember(self, owner_id: int, turn: Turn) -> RememberResult:
-        """Store one chat turn and queue it for extraction, in one transaction. Turns are immutable."""
+    def remember(self, owner_id: int, turn: Turn, *, doc: NewDocument | None = None) -> RememberResult:
+        """Store one chat turn and queue it for extraction, in one transaction. Turns are immutable.
+
+        doc: the turn already chunked and embedded (Engine.plan, then Pending.finish), so a
+        service can embed off the store's thread. It must be this turn's text under this
+        owner; otherwise the turn is prepared here.
+        """
         if turn.role not in ("user", "assistant"):
             raise ValueError(f"role must be 'user' or 'assistant', not {turn.role!r}")
         occurred = iso_time(turn.occurred_at)
@@ -153,7 +169,11 @@ class Memory:
             if row[1] != turn.text:
                 raise ValueError(f"turn {turn.session_id}#{turn.position} exists with other text; forget it first")
             return RememberResult(row[0], "unchanged", False)
-        doc = self.engine.prepare(owner_id, "chat", f"{turn.session_id}#{turn.position}", turn.text, self.chunker)
+        external_id = f"{turn.session_id}#{turn.position}"
+        if doc is None:
+            doc = self.engine.prepare(owner_id, "chat", external_id, turn.text, self.chunker)
+        elif (doc.owner_id, doc.source, doc.external_id, doc.text) != (owner_id, "chat", external_id, turn.text):
+            raise ValueError("doc was prepared for a different turn")
         queued = turn.role in self.extract_roles
         with self.store.transaction("memory.remember"):
             put = self.store.put_in_transaction(doc)
@@ -177,33 +197,50 @@ class Memory:
 
         ExtractionFailed for one turn: counted, retried later. ExtractionStopped
         (a bad key, a spent budget) propagates: the turns stay queued.
+        due() and finish() are the two halves that touch the store, so a service
+        can call the extractor on another thread in between.
         """
         if self.extractor is None:
             return ExtractRun(0, 0, 0, 0)
+        counts = {"done": 0, "facts": 0, "failed": 0, "gave_up": 0}
+        for job in self.due(limit):
+            try:
+                found: Sequence[Fact] | ExtractionFailed = self.extractor.extract(job.turn, job.context, job.known)
+            except ExtractionFailed as err:
+                found = err
+            counts[self.finish(job, found)] += 1
+            if not isinstance(found, ExtractionFailed):
+                counts["facts"] += len(found)
+        return ExtractRun(counts["done"], counts["facts"], counts["failed"], counts["gave_up"])
+
+    def due(self, limit: int = 100) -> list[ExtractJob]:
+        """The queued turns due for extraction, oldest said first, each with what the extractor reads."""
         rows = self.con.execute(
             "SELECT q.turn_id, q.attempts, t.owner_id, t.session_id, t.position, t.role, t.text, t.occurred_at "
             "FROM extraction_queue q JOIN turns t ON t.document_id = q.turn_id "
             "WHERE q.next_try_at IS NOT NULL AND q.next_try_at <= ? ORDER BY t.occurred_at, q.turn_id LIMIT ?",
             (self.clock(), limit)).fetchall()
-        done = facts = failed = gave_up = 0
+        jobs = []
         for turn_id, attempts, owner_id, session_id, position, role, text, occurred in rows:
-            turn = Turn(session_id, position, role, text, occurred)
-            context = [Turn(session_id, p, r, x, o) for p, r, x, o in reversed(self.con.execute(
+            context = tuple(Turn(session_id, p, r, x, o) for p, r, x, o in reversed(self.con.execute(
                 "SELECT position, role, text, occurred_at FROM turns WHERE owner_id = ? AND session_id = ? AND position < ? "
-                "ORDER BY position DESC LIMIT ?", (owner_id, session_id, position, self.context_turns)).fetchall())]
-            known = [s for (s,) in self.con.execute(
-                "SELECT DISTINCT slot FROM assertions WHERE owner_id = ? AND slot != '' ORDER BY slot", (owner_id,))]
-            try:
-                found = self.extractor.extract(turn, context, known)
-            except ExtractionFailed as err:
-                if self._record_failure(turn_id, attempts + 1 if err.retry else self.max_attempts, str(err)):
-                    failed += 1
-                else:
-                    gave_up += 1
-                continue
-            self._apply(owner_id, turn_id, turn, found)
-            done, facts = done + 1, facts + len(found)
-        return ExtractRun(done, facts, failed, gave_up)
+                "ORDER BY position DESC LIMIT ?", (owner_id, session_id, position, self.context_turns)).fetchall()))
+            known = tuple(s for (s,) in self.con.execute(
+                "SELECT DISTINCT slot FROM assertions WHERE owner_id = ? AND slot != '' ORDER BY slot", (owner_id,)))
+            jobs.append(ExtractJob(turn_id, attempts, owner_id, Turn(session_id, position, role, text, occurred),
+                                   context, known))
+        return jobs
+
+    def finish(self, job: ExtractJob, found: Sequence[Fact] | ExtractionFailed) -> str:
+        """Apply what the extractor returned for `job`, or record its failure. Returns 'done', 'failed' or 'gave_up'.
+
+        Safe if the turn was forgotten meanwhile: the facts are dropped (_apply checks the queue row).
+        """
+        if isinstance(found, ExtractionFailed):
+            attempts = job.attempts + 1 if found.retry else self.max_attempts
+            return "failed" if self._record_failure(job.turn_id, attempts, str(found)) else "gave_up"
+        self._apply(job.owner_id, job.turn_id, job.turn, found)
+        return "done"
 
     def _record_failure(self, turn_id: int, attempts: int, error: str) -> bool:
         """Back off exponentially; give up (next_try_at NULL) after max_attempts. True if it will be retried."""
@@ -254,6 +291,42 @@ class Memory:
             crashpoints.hit("memory.erase.saved")
             self.store.checkpoint_wal()
         return ForgetTurnResult(None if row is None else row[0], removed, changed)
+
+    def forget_owner(self, owner_id: int, *, erase: bool = False) -> int:
+        """Delete an owner and everything they ever stored, in one transaction. Returns documents deleted.
+
+        Memories and their beliefs, assertions, queued extractions, turns, then
+        every document (each through the store, so chunks, postings, shared
+        embeddings' reference counts and the vector index's outbox are handled
+        as for one forget), then the owner row itself. erase=True as in Engine.forget.
+        """
+        docs = self.con.execute("SELECT source, external_id FROM documents WHERE owner_id = ? ORDER BY id",
+                                (owner_id,)).fetchall()
+        with self.store.transaction("memory.forget_owner"):
+            self.con.execute("DELETE FROM memory_beliefs WHERE memory_id IN (SELECT id FROM memories WHERE owner_id = ?)",
+                             (owner_id,))
+            self.con.execute("DELETE FROM memories WHERE owner_id = ?", (owner_id,))
+            self.con.execute("DELETE FROM assertions WHERE owner_id = ?", (owner_id,))
+            self.con.execute("DELETE FROM extraction_queue WHERE turn_id IN (SELECT document_id FROM turns WHERE owner_id = ?)",
+                             (owner_id,))
+            self.con.execute("DELETE FROM turns WHERE owner_id = ?", (owner_id,))
+            for source, external_id in docs:
+                self.store.forget_in_transaction(owner_id, source, external_id)
+            self.con.execute("DELETE FROM owners WHERE id = ?", (owner_id,))
+        if erase:
+            self.engine.checkpoint()
+            crashpoints.hit("memory.erase.saved")
+            self.store.checkpoint_wal()
+        return len(docs)
+
+    def valid_chunks(self, owner_id: int, *, as_of: str | None = None, known_at: str | None = None
+                     ) -> dict[int, MemoryView]:
+        """Every chunk of a memory true at `as_of` as known at `known_at`, with its memory: what recall searches."""
+        rows = self.con.execute(
+            "SELECT c.id, m.id, m.slot, m.value, c.text, b.valid_from, b.valid_to FROM memories m "
+            "JOIN memory_beliefs b ON b.memory_id = m.id JOIN chunks c ON c.document_id = m.document_id "
+            f"WHERE m.owner_id = :owner AND {_HOLDS}", {"owner": owner_id, **self._times(as_of, known_at)}).fetchall()
+        return {r[0]: MemoryView(*r[1:]) for r in rows}
 
     def forget_memory(self, owner_id: int, memory_id: int, *, erase: bool = False) -> list[tuple[str, int]]:
         """Forget a fact by forgetting every turn that states it (other facts from those turns go too).
@@ -389,18 +462,13 @@ class Memory:
         """Hybrid search over the memories true at `as_of` as known at `known_at`. A superseded value can't appear."""
         # One query for the memories that hold and their chunks: no list of ids bound as parameters, which SQLite
         # caps (32,766 a statement), so an owner with more valid memories than that can still recall.
-        rows = self.con.execute(
-            "SELECT c.id, m.id, m.slot, m.value, c.text, b.valid_from, b.valid_to FROM memories m "
-            "JOIN memory_beliefs b ON b.memory_id = m.id JOIN chunks c ON c.document_id = m.document_id "
-            f"WHERE m.owner_id = :owner AND {_HOLDS}", {"owner": owner_id, **self._times(as_of, known_at)}).fetchall()
-        if not rows:
+        view_of = self.valid_chunks(owner_id, as_of=as_of, known_at=known_at)
+        if not view_of:
             return []
-        valid = {r[1]: MemoryView(*r[1:]) for r in rows}
-        chunk_of = {r[0]: r[1] for r in rows}
         self.engine.refresh()
         hits = self.engine.search(query, self.embed_query(query), config, k, owner_id,
-                                  np.array(sorted(chunk_of), dtype=np.int64))
-        return [MemoryHit(valid[chunk_of[h.chunk.id]], h.score) for h in hits]
+                                  np.array(sorted(view_of), dtype=np.int64))
+        return [MemoryHit(view_of[h.chunk.id], h.score) for h in hits]
 
     def search_chats(self, owner_id: int, query: str, *, k: int = 10, since: str | None = None, until: str | None = None,
                      config: FusionConfig = SHIPPED) -> list[TurnHit]:

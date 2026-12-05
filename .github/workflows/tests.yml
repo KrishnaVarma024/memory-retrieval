@@ -24,6 +24,6 @@ jobs:
         with:
           enable-cache: true
       - name: Install (Python from .python-version; CPU-only torch on Linux, as pyproject.toml says)
-        run: uv sync --locked --extra dense
+        run: uv sync --locked --extra dense --extra service
       - name: Run the tests
         run: uv run pytest -q
