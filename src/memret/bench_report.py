@@ -9,6 +9,10 @@ TARGETS = [("search_full", "Search, full pipeline (embed, both retrievers, fusio
            ("search_no_rerank", "Search without the reranker", 50.0)]
 
 
+def _yes(flag: bool) -> str:
+    return "yes" if flag else "**no**"
+
+
 def _f(x, unit="") -> str:
     if x is None:
         return "–"
@@ -101,7 +105,7 @@ def _section(r: dict) -> list[str]:
             lat = kw[name]["latency_ms"]
             lines.append(f"| {label} | {_f(kw[name]['open_seconds'], ' s')} | {_f(lat['p50'])} | {_f(lat['p95'])} | "
                          f"{_f(lat['p99'])} |")
-        lines += ["", f"Scores and ids identical for every question: {kw['identical']}.", ""]
+        lines += ["", f"Scores and ids identical for every question: {_yes(kw['identical'])}.", ""]
     lines += ["### Under load", "",
               "`memret.serve` in a process of its own on 127.0.0.1, the clients in another; closed loop: each client "
               "sends its next search when the last answer arrives (or, after a 503, when Retry-After says), for 20 "
@@ -150,6 +154,6 @@ def _section(r: dict) -> list[str]:
               "### Backup and the restore drill", "",
               f"Online backup {_f(bk['backup_seconds'], ' s')} ({_f(bk['backup_mb'], ' MB')}); restore "
               f"{_f(bk['restore_seconds'], ' s')}; opening the restored store, which rebuilds the vector index, "
-              f"{_f(bk['open_seconds_rebuilding_index'], ' s')}. Row counts match: {bk['counts_match']}; searches "
-              f"answered from live chunks: {bk['searches_ok']}; drill passed: {bk['passed']}."]
+              f"{_f(bk['open_seconds_rebuilding_index'], ' s')}. Row counts match: {_yes(bk['counts_match'])}; searches "
+              f"answered from live chunks: {bk['searches_ok']}; drill passed: {_yes(bk['passed'])}."]
     return lines

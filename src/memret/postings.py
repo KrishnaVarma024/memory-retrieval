@@ -1,11 +1,10 @@
 """The keyword index's postings, and each chunk's owner and length, kept in memory: derived from SQLite, never ahead.
 
 Phase 5 scored BM25 straight from the postings table. At 100,000 chat turns
-that is the slowest part of a search by far: a typical question shares a word
-with 64,000 of them, and SQLite hands every posting back as a Python tuple,
-term after term, then the owner check asks SQLite again, 500 ids at a time.
-Measured on the load-test store: 119 ms at the median for keyword search
-alone, against a 50 ms target for a whole search.
+that is the slowest part of a search by far: a question shares a word with
+most of them, and SQLite hands every posting back as a Python tuple, term
+after term, then the owner check asks SQLite again, 500 ids at a time. The
+load test measures both ways on the same store (BENCH.md).
 
 So the store keeps a copy in numpy arrays: for every term, the ids of the
 chunks containing it (ascending) and how often; for every chunk, its owner and
@@ -25,8 +24,8 @@ The arrays hold exactly what the SQL query returned, in the same order (chunk
 ids are never reused and only grow, so a new chunk is always appended at the
 end), so BM25's arithmetic is unchanged: scores are equal to the last bit.
 
-Memory: about 12 bytes a posting. The 100,000-turn load-test store has
-roughly 7 million postings, so under 100 MB.
+Memory: 16 bytes a posting (a chunk id and a count, int64 each), plus 16
+bytes a chunk.
 """
 
 from __future__ import annotations
