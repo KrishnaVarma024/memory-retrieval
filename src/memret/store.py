@@ -301,6 +301,7 @@ class StoredChunk:
     end_char: int
     text: str
     external_id: str
+    source: str = ""  # the document's source: 'file', 'chat', 'memory' or 'corpus'
 
 
 @dataclass(frozen=True)
@@ -469,6 +470,12 @@ class Store:
         with self._write():
             cur = self.con.execute("INSERT INTO owners(external_id, created_at) VALUES (?, ?)", (external_id, _now()))
         return cur.lastrowid
+
+    def owner_id(self, external_id: str) -> int | None:
+        """The owner's id, or None if it has never stored anything. Unlike owner(), never creates one:
+        a read must not write, and a search for a stranger must not make them exist."""
+        row = self.con.execute("SELECT id FROM owners WHERE external_id = ?", (external_id,)).fetchone()
+        return None if row is None else row[0]
 
     def put_document(self, doc: NewDocument) -> PutResult:
         """Store one document in one transaction. Same text again: nothing changes. New text: replaced atomically."""
@@ -717,7 +724,7 @@ class Store:
         for start in range(0, len(ids), 500):
             part = ids[start:start + 500]
             for row in self.con.execute(
-                    "SELECT c.id, c.document_id, c.owner_id, c.ordinal, c.start_char, c.end_char, c.text, d.external_id "
+                    "SELECT c.id, c.document_id, c.owner_id, c.ordinal, c.start_char, c.end_char, c.text, d.external_id, d.source "
                     f"FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id IN ({','.join('?' * len(part))})", part):
                 out[row[0]] = StoredChunk(*row)
         return out

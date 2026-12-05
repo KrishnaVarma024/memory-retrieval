@@ -257,3 +257,22 @@ def test_recall_works_past_sqlites_limit_on_bound_parameters(engine):
             engine.store.con.execute("INSERT INTO memory_beliefs VALUES (?, ?, NULL, ?, NULL)", (mid, JAN, JAN))
     hits = m.recall(o, "fact number 7", k=3)
     assert len(hits) == 3 and len(m.facts(o)) == n
+
+
+def test_forgetting_an_owner_removes_everything_they_had_and_nothing_of_anyone_else(engine):
+    m, clock = build(engine, {("s", 0): [("Lives in Boston", "home_city", "boston")],
+                              ("t", 0): [("Lives in Boston", "home_city", "boston")]})
+    a, b = engine.store.owner("a"), engine.store.owner("b")
+    for owner, session in ((a, "s"), (b, "t")):
+        m.remember(owner, Turn(session, 0, "user", "I live in Boston", JAN))
+        engine.put(owner, "file", "notes", "the same note, word for word")
+    m.extract_pending()
+    assert m.forget_owner(a) == 3  # the turn, the note, and the memory's own document
+    tables = ("documents", "chunks", "turns", "assertions", "memories", "extraction_queue")
+    left = {t: engine.store.con.execute(f"SELECT count(*) FROM {t} WHERE owner_id = ?" if t != "extraction_queue"
+                                        else "SELECT count(*) FROM extraction_queue", (a,) if t != "extraction_queue"
+                                        else ()).fetchone()[0] for t in tables}
+    assert left == dict.fromkeys(tables, 0) and engine.store.owner_id("a") is None
+    assert [f.value for f in m.facts(b)] == ["boston"] and m.verify() == []
+    shared = engine.store.cached_vectors(["the same note, word for word"])
+    assert len(shared) == 1  # b's copy still has its vector: the shared cache entry lost one reference, not its row

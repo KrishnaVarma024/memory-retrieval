@@ -292,6 +292,42 @@ class Memory:
             self.store.checkpoint_wal()
         return ForgetTurnResult(None if row is None else row[0], removed, changed)
 
+    def forget_owner(self, owner_id: int, *, erase: bool = False) -> int:
+        """Delete an owner and everything they ever stored, in one transaction. Returns documents deleted.
+
+        Memories and their beliefs, assertions, queued extractions, turns, then
+        every document (each through the store, so chunks, postings, shared
+        embeddings' reference counts and the vector index's outbox are handled
+        as for one forget), then the owner row itself. erase=True as in Engine.forget.
+        """
+        docs = self.con.execute("SELECT source, external_id FROM documents WHERE owner_id = ? ORDER BY id",
+                                (owner_id,)).fetchall()
+        with self.store.transaction("memory.forget_owner"):
+            self.con.execute("DELETE FROM memory_beliefs WHERE memory_id IN (SELECT id FROM memories WHERE owner_id = ?)",
+                             (owner_id,))
+            self.con.execute("DELETE FROM memories WHERE owner_id = ?", (owner_id,))
+            self.con.execute("DELETE FROM assertions WHERE owner_id = ?", (owner_id,))
+            self.con.execute("DELETE FROM extraction_queue WHERE turn_id IN (SELECT document_id FROM turns WHERE owner_id = ?)",
+                             (owner_id,))
+            self.con.execute("DELETE FROM turns WHERE owner_id = ?", (owner_id,))
+            for source, external_id in docs:
+                self.store.forget_in_transaction(owner_id, source, external_id)
+            self.con.execute("DELETE FROM owners WHERE id = ?", (owner_id,))
+        if erase:
+            self.engine.checkpoint()
+            crashpoints.hit("memory.erase.saved")
+            self.store.checkpoint_wal()
+        return len(docs)
+
+    def valid_chunks(self, owner_id: int, *, as_of: str | None = None, known_at: str | None = None
+                     ) -> dict[int, MemoryView]:
+        """Every chunk of a memory true at `as_of` as known at `known_at`, with its memory: what recall searches."""
+        rows = self.con.execute(
+            "SELECT c.id, m.id, m.slot, m.value, c.text, b.valid_from, b.valid_to FROM memories m "
+            "JOIN memory_beliefs b ON b.memory_id = m.id JOIN chunks c ON c.document_id = m.document_id "
+            f"WHERE m.owner_id = :owner AND {_HOLDS}", {"owner": owner_id, **self._times(as_of, known_at)}).fetchall()
+        return {r[0]: MemoryView(*r[1:]) for r in rows}
+
     def forget_memory(self, owner_id: int, memory_id: int, *, erase: bool = False) -> list[tuple[str, int]]:
         """Forget a fact by forgetting every turn that states it (other facts from those turns go too).
 
@@ -426,18 +462,13 @@ class Memory:
         """Hybrid search over the memories true at `as_of` as known at `known_at`. A superseded value can't appear."""
         # One query for the memories that hold and their chunks: no list of ids bound as parameters, which SQLite
         # caps (32,766 a statement), so an owner with more valid memories than that can still recall.
-        rows = self.con.execute(
-            "SELECT c.id, m.id, m.slot, m.value, c.text, b.valid_from, b.valid_to FROM memories m "
-            "JOIN memory_beliefs b ON b.memory_id = m.id JOIN chunks c ON c.document_id = m.document_id "
-            f"WHERE m.owner_id = :owner AND {_HOLDS}", {"owner": owner_id, **self._times(as_of, known_at)}).fetchall()
-        if not rows:
+        view_of = self.valid_chunks(owner_id, as_of=as_of, known_at=known_at)
+        if not view_of:
             return []
-        valid = {r[1]: MemoryView(*r[1:]) for r in rows}
-        chunk_of = {r[0]: r[1] for r in rows}
         self.engine.refresh()
         hits = self.engine.search(query, self.embed_query(query), config, k, owner_id,
-                                  np.array(sorted(chunk_of), dtype=np.int64))
-        return [MemoryHit(valid[chunk_of[h.chunk.id]], h.score) for h in hits]
+                                  np.array(sorted(view_of), dtype=np.int64))
+        return [MemoryHit(view_of[h.chunk.id], h.score) for h in hits]
 
     def search_chats(self, owner_id: int, query: str, *, k: int = 10, since: str | None = None, until: str | None = None,
                      config: FusionConfig = SHIPPED) -> list[TurnHit]:
