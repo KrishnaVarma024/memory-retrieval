@@ -266,6 +266,13 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
                             erase: bool = True):
         return await service.forget_memory(owner, memory_id, erase=erase, trace=request.state.trace)
 
+    @app.post("/v1/admin/backup", status_code=201)
+    async def backup(request: Request):
+        """An online backup into HOME/backups/, named by the time it was taken. Requests keep being served."""
+        from datetime import datetime, timezone
+        name = datetime.now(timezone.utc).strftime("memory-%Y%m%dT%H%M%SZ.sqlite")
+        return await service.backup(service.settings.home / "backups" / name)
+
     @app.delete("/v1/owners")
     async def forget_owner(request: Request, owner: str = Query(min_length=1), erase: bool = True):
         return await service.forget_owner(owner, erase=erase, trace=request.state.trace)

@@ -549,6 +549,15 @@ class Service:
             done[await self._store(self.memory.finish, job, found)] += 1
         return dict(done)
 
+    async def backup(self, dest: Path) -> dict:
+        """An online backup of the database, consistent as of one moment, taken while requests are served."""
+        from .backup import backup_database
+        if self.state != "ready":
+            raise NotReady(f"the service is {self.state}")
+        t = time.perf_counter()
+        info = await self._call(self._io, backup_database, Path(self.settings.home) / "memory.sqlite", Path(dest))
+        return dict(info, seconds=round(time.perf_counter() - t, 3))
+
 
 def _ms(since: float) -> float:
     return round((time.perf_counter() - since) * 1000, 3)
