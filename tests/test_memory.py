@@ -5,8 +5,8 @@ import pytest
 
 from memret.embed import ModelSpec
 from memret.engine import Engine
-from memret.extract import ExtractionStopped, ScriptedExtractor, Turn, make_fact
-from memret.memory import Memory, add_seconds
+from memret.extract import ExtractionFailed, ExtractionStopped, ScriptedExtractor, Turn, make_fact
+from memret.memory import ExtractRun, Memory, add_seconds
 
 MODEL = ModelSpec("test/model", "1", 8)
 JAN, FEB, MAR, APR, MAY, JUN = (f"2026-0{m}-01T00:00:00Z" for m in range(1, 7))
@@ -187,6 +187,23 @@ def test_a_stopped_extractor_leaves_turns_queued(engine):
     assert m.pending(o) == {"waiting": 1, "given_up": 0}
 
 
+def test_a_turn_that_fails_for_good_is_given_up_at_once(engine):
+    class CutOff:
+        calls = 0
+
+        def extract(self, *a):
+            CutOff.calls += 1
+            raise ExtractionFailed("the reply was cut off at max_tokens=1024", retry=False)
+    clock = Clock(JAN)
+    m = Memory(engine, CutOff(), clock=clock)
+    o = engine.store.owner("u")
+    m.remember(o, Turn("s1", 0, "user", "a very long message", JAN))
+    assert m.extract_pending() == ExtractRun(0, 0, 0, 1)
+    clock.now = "2026-12-31T00:00:00Z"
+    m.extract_pending()
+    assert CutOff.calls == 1 and m.pending(o) == {"waiting": 0, "given_up": 1}
+
+
 def test_search_chats_filters_by_time(engine):
     m, clock = build(engine, {})
     o = engine.store.owner("u")
@@ -224,3 +241,19 @@ def test_erase_leaves_no_trace_of_a_forgotten_turn_on_disk(engine, tmp_path):
     m.forget_turn(o, "s1", 0, erase=True)
     leftovers = [p.name for p in tmp_path.iterdir() if p.is_file() and b"zqxjv" in p.read_bytes()]
     assert leftovers == []
+
+
+def test_recall_works_past_sqlites_limit_on_bound_parameters(engine):
+    """recall once bound every valid memory's id as a parameter; SQLite allows 32,766 a statement."""
+    m, clock = build(engine, {})
+    o = engine.store.owner("u")
+    n = 32_800
+    with engine.store.transaction("test.bulk"):
+        for i in range(n):
+            text = f"Fact number {i}"
+            put = engine.store.put_in_transaction(engine.prepare(o, "memory", f"f{i}", text))
+            mid = engine.store.con.execute("INSERT INTO memories(owner_id, slot, value, document_id) VALUES (?, '', ?, ?)",
+                                           (o, text.lower(), put.document_id)).lastrowid
+            engine.store.con.execute("INSERT INTO memory_beliefs VALUES (?, ?, NULL, ?, NULL)", (mid, JAN, JAN))
+    hits = m.recall(o, "fact number 7", k=3)
+    assert len(hits) == 3 and len(m.facts(o)) == n

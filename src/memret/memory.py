@@ -54,7 +54,7 @@ Key = tuple[str, str | None]  # (slot, value) for a standalone fact (slot ''), (
 
 
 def utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))  # one clock: see store._now
 
 
 def add_seconds(when: str, seconds: float) -> str:
@@ -196,7 +196,7 @@ class Memory:
             try:
                 found = self.extractor.extract(turn, context, known)
             except ExtractionFailed as err:
-                if self._record_failure(turn_id, attempts + 1, str(err)):
+                if self._record_failure(turn_id, attempts + 1 if err.retry else self.max_attempts, str(err)):
                     failed += 1
                 else:
                     gave_up += 1
@@ -387,12 +387,16 @@ class Memory:
     def recall(self, owner_id: int, query: str, *, k: int = 10, as_of: str | None = None, known_at: str | None = None,
                config: FusionConfig = SHIPPED) -> list[MemoryHit]:
         """Hybrid search over the memories true at `as_of` as known at `known_at`. A superseded value can't appear."""
-        valid = {v.id: v for v in self.facts(owner_id, as_of=as_of, known_at=known_at)}
-        chunk_of = dict(self.con.execute(
-            f"SELECT c.id, m.id FROM memories m JOIN chunks c ON c.document_id = m.document_id "
-            f"WHERE m.owner_id = ? AND m.id IN ({','.join('?' * len(valid))})", [owner_id, *valid])) if valid else {}
-        if not chunk_of:
+        # One query for the memories that hold and their chunks: no list of ids bound as parameters, which SQLite
+        # caps (32,766 a statement), so an owner with more valid memories than that can still recall.
+        rows = self.con.execute(
+            "SELECT c.id, m.id, m.slot, m.value, c.text, b.valid_from, b.valid_to FROM memories m "
+            "JOIN memory_beliefs b ON b.memory_id = m.id JOIN chunks c ON c.document_id = m.document_id "
+            f"WHERE m.owner_id = :owner AND {_HOLDS}", {"owner": owner_id, **self._times(as_of, known_at)}).fetchall()
+        if not rows:
             return []
+        valid = {r[1]: MemoryView(*r[1:]) for r in rows}
+        chunk_of = {r[0]: r[1] for r in rows}
         self.engine.refresh()
         hits = self.engine.search(query, self.embed_query(query), config, k, owner_id,
                                   np.array(sorted(chunk_of), dtype=np.int64))

@@ -28,7 +28,7 @@ passes 57 of 58, and the one miss is the same fact in other words.
 | Part | File | Notes |
 | --- | --- | --- |
 | Timeline | `timeline.py` | Pure functions, no storage. From the assertions about one slot, `periods()` gives its history and `beliefs()` gives that history as believed at every moment. Five rules, below. |
-| Extraction | `extract.py` | A fact is a sentence, plus a slot and value when it fills a single-valued attribute (`home_city`, `employer`, `deadline:thesis`). 20 slots. `ScriptedExtractor` for the suite; `ClaudeExtractor` calls the Messages API with the standard library, with retries, a call budget and a reply parser that repairs a bad fact instead of failing the turn. |
+| Extraction | `extract.py` | A fact is a sentence, plus a slot and value when it fills a single-valued attribute (`home_city`, `employer`, `deadline:thesis`). 20 slots. `ScriptedExtractor` for the suite; `ClaudeExtractor` calls the Messages API with the standard library, with retries, a call budget and a reply parser that repairs or drops a bad fact instead of failing the turn. |
 | Memory | `memory.py` | `remember` (store a turn, queue it), `extract_pending`, `forget_turn`, `forget_memory`; reads `current`, `history`, `facts`, `recall` at any (as of, known at); `search_chats` in a time window; `verify`. |
 | Store | `store.py` | Schema 3: `turns`, `extraction_queue`, `assertions`, `memories`, `memory_beliefs`. `transaction(label)` so memory's rows and the store's documents commit together. |
 | Engine | `engine.py`, `vector_store.py` | `search(..., allowed=ids)`: rank only those chunks, inside both retrievers. `refresh()`: catch the index up in memory without saving. |
@@ -150,14 +150,21 @@ extraction; and extraction needs attempts, backoff and giving up, which the
 index never does. A turn that fails five times stays in the queue, marked,
 counted by `pending()`, and still searchable.
 
-`ClaudeExtractor` separates two kinds of failure. `ExtractionFailed` (a
-timeout, a 429 or 5xx after three retries with full jitter, a reply that isn't
-`{"facts": [...]}`) fails this turn: retry later. `ExtractionStopped` (no key,
-a rejected key or model, the call budget spent) stops the run: retrying the
-same request can't help, and the run reports the API's own error message. A
-single bad fact inside a good reply (an unknown slot, an unparseable date) is
-repaired, most faithful first, or dropped, and noted: asking again would only
-get the same answer.
+`ClaudeExtractor` separates three kinds of failure. `ExtractionFailed` (a
+timeout, a 429 or 5xx after three retries with full jitter, each waiting at
+least what the API's `Retry-After` asks, up to a minute; a reply that isn't `{"facts": [...]}`) fails this
+turn: retry later. A reply cut off at `max_tokens` fails it for good: the
+same message would be cut off again, so the turn is given up at once instead
+of spending four more attempts. `ExtractionStopped` (no key, a rejected key
+or model, the call budget spent) stops the run: retrying the same request
+can't help, and the run reports the API's own error message. A single bad
+fact inside a good reply is repaired (an unparseable date becomes "from the
+message") or dropped (an empty text, or a slot that isn't one of ours), and
+noted. A fact with an invented slot is dropped rather than kept as a
+standalone fact: the model gave it a slot because it changes, and a
+standalone fact never does, so "Lives in Atlanta" would sit beside
+`home_city = boston` for good. (Found in the Phase 6 review; the first
+version kept it.)
 
 ### Days, not times
 
@@ -467,6 +474,10 @@ histories, answer with a model, judge, with and without supersession.
   needs a code change.
 - Days, not times: two dated facts on the same past day are ordered by when
   they were recorded.
+- Days are UTC days. The model resolves "yesterday" or "next Monday" against
+  the UTC date, which for a user in India after 18:30 UTC is already the next
+  local day, so a fact's start can be up to a day off. The user's time zone
+  would have to reach the prompt.
 - LongMemEval is retrieval only, on S (about 50 sessions per question);
   dense and hybrid on a sample of 60 questions, where hybrid's lead over
   dense isn't significant.
