@@ -9,7 +9,7 @@ produced by a command in this repository. The first layers reproduce published b
 reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
 below it or its own test suite before anything is built on top.
 
-**Status:** all seven phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md).
+**Status:** all eight phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md); Phase 8 packaged it as a Docker image with API keys and a deploy to Fly.io.
 
 ## Results at a glance
 
@@ -25,6 +25,7 @@ below it or its own test suite before anything is built on top.
 | Service at 100,000 chunks | HTTP and MCP over one process. On the MacBook (Apple M2): full search p95 160 ms with all 10 candidates reranked (target 250 ms), without the reranker 22.8 ms (target 50 ms): both met. Under 64 clients a bounded queue holds the median at 0.7 s where an unbounded one gives 1.2 s | [BENCH.md](BENCH.md) |
 | Keyword search at 100,000 chunks | 285 ms p95 reading postings from SQLite, 4.7 ms from an in-memory copy kept in step with every commit; scores identical to the last bit | [BENCH.md](BENCH.md) |
 | Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on three broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
+| Ready to deploy | A Docker image built from the lockfile and smoke-tested in CI on every pull request; API keys bound to owners on HTTP and MCP; it refuses to listen on a network without them | [phase 8](docs/design/08-production.md) |
 
 ## Architecture
 
@@ -145,6 +146,26 @@ claude mcp add --transport stdio memret -- uv run python -m memret.serve --home 
 
 The agent gets five tools: `search`, `remember`, `recall`, `store_document` and `forget`. Every
 answer says whether it is degraded and how; every response carries a request id and per-stage timings.
+
+### Deploy it
+
+Over a network every request needs an API key, and a key names the owners it may use. Without keys the
+service refuses any address but loopback.
+
+```bash
+uv run python -m memret.auth new --name laptop --owner me --into keys.json   # prints the key once
+docker build -t memret .
+docker run -p 8000:8000 -v memret-data:/data -e MEMRET_KEYS="$(cat keys.json)" memret
+
+export MEMRET_KEY=<the key>                                                  # your shell only
+curl -s localhost:8000/v1/search -H "Authorization: Bearer $MEMRET_KEY" -H 'content-type: application/json' \
+  -d '{"owner": "me", "query": "when do I fly to Portugal?"}'
+uv run python -m memret.smoke --url http://localhost:8000 --owner me        # the deploy's acceptance test
+claude mcp add --transport http memret http://localhost:8000/mcp/ --header "Authorization: Bearer $MEMRET_KEY"
+```
+
+On Fly.io, `fly.toml` runs one 1 GB machine with a volume that stops when idle; the steps are in
+[docs/design/08-production.md](docs/design/08-production.md#deploying-to-flyio).
 
 ## How it was built
 
@@ -743,6 +764,41 @@ On the M2:
 
 Full tables: [BENCH.md](BENCH.md). Write-up: [docs/design/07-service.md](docs/design/07-service.md).
 </details>
+<details>
+<summary><strong>Phase 8: Ready to deploy</strong>: a Docker image smoke-tested in CI, API keys bound to owners on HTTP and MCP, a deploy to Fly.io</summary>
+
+#### How it works
+
+```
+request ─ Authorization: Bearer <key> ─ SHA-256, compared with every stored hash ─ 401 if none matches
+        ─ /v1/admin/* needs an admin key (403) ─ the caller goes into a context variable
+        ─ service: require_owner(owner) before any work (403), for HTTP routes and MCP tools alike
+image   ─ uv sync --locked (CPU torch) ─ weights baked in, loaded offline ─ user memret ─ store on /data
+deploy  ─ Fly.io: one 1 GB machine in bom, a volume, stopped when idle, started by the next request
+```
+
+- **Keys bound to owners** (`auth.py`): shown once, kept as SHA-256 in `MEMRET_KEYS`, compared with
+  `hmac.compare_digest` across every entry. A key lists the owners it may use; admin keys add backups
+  and migrations. The log names the key, never shows it.
+- **One check for both front doors**: HTTP authenticates and passes the caller on; the service checks
+  the owner, so MCP tools are covered by the same line of code. Tests fail when the service skips the
+  check, when the caller isn't passed on, and when admin routes are open.
+- **Safe by default**: no keys, no network. `serve --host 0.0.0.0` without `MEMRET_KEYS` exits, and
+  the image's command binds 0.0.0.0, so it can't run open by accident (CI checks it refuses).
+- **The image** (`Dockerfile`): two stages from `uv.lock`, CPU-only torch, the pinned weights baked in
+  so a cold start never calls the Hugging Face hub; only the six files transformers loads, 214 MB
+  instead of over 2 GB.
+- **The acceptance test** (`smoke.py`): checks a running deploy from outside (401, 403, remember, find,
+  forget, find nothing) and times startup and searches. CI runs it against the image on every pull request.
+
+#### Results
+
+The image on the build machine, from [reports/phase8/docker-build-machine.json](reports/phase8/docker-build-machine.json):
+all seven smoke checks pass; ready 7.57 s after start; search p50 45.1 ms at the client, 40.1 ms at
+the server (30 searches). The Fly.io run joins `reports/phase8/` once deployed.
+
+Write-up: [docs/design/08-production.md](docs/design/08-production.md).
+</details>
 
 ## Reproduce
 
@@ -750,7 +806,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 438 tests, about a minute, no network
+uv run pytest -q                              # 457 tests, about a minute, no network
 ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
@@ -832,7 +888,7 @@ The eight that shaped the most code:
 | Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
 
 <details>
-<summary>All 42 decisions, each with the alternative considered</summary>
+<summary>All 46 decisions, each with the alternative considered</summary>
 
 | Decision | Why | Alternative considered |
 | --- | --- | --- |
@@ -878,6 +934,10 @@ The eight that shaped the most code:
 | Back up through a second connection, in one step | One read snapshot is consistent and, in WAL mode, never blocks the writer | Copy the files, or stop the service |
 | Change the embedding model by backfill, snapshot, then one switch step | Search keeps working throughout; the step that switches also finishes the stragglers, so it converges under load | Re-embed offline and restart |
 | Keep the postings in memory, derived and updated only after COMMIT | Keyword search at 100,000 chunks: 285 ms p95 from SQLite, 4.7 ms from memory, scores unchanged; a crash loses nothing to recover | Read SQLite per query, or WAND-style pruning |
+| Static API keys bound to owners, kept as SHA-256 | One user and a few agents; 256 random bits need no slow hash, and a leaked list gives no key away | OAuth 2.1, which MCP specifies for remote servers: an identity provider to run for one user |
+| The service checks owners; HTTP only authenticates | One check covers HTTP and MCP, and a new route can't forget it | A check in each route and each tool |
+| No keys means loopback only, enforced at start | An open network service should take a deliberate act, not a missing variable | A warning in the log |
+| Weights baked into the image; one machine that stops when idle | A cold start never waits on the hub; SQLite and the volume have one owner, and idle costs disk only | Download at first start; several machines, which would be several memories |
 
 </details>
 
@@ -930,8 +990,10 @@ src/memret/
     backup.py      online backups, restores, the restore drill
     migrate.py     changing the embedding model without downtime
     loadtest.py    command: the 100,000-turn load test; bench_report.py lays out BENCH.md
+    auth.py        API keys: hashes, owners, admin; command: make a key
+    smoke.py       command: check a running deploy from outside and time it
 examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
-tests/             438 tests
+tests/             457 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
@@ -939,6 +1001,8 @@ reports/phase4/    results written by the Phase 4 commands
 reports/phase5/    results written by the Phase 5 commands
 reports/phase6/    results written by the Phase 6 commands
 reports/phase7/    the load test's raw results, one JSON per machine (BENCH.md lays them out)
+reports/phase8/    smoke-test results, one JSON per deploy
+Dockerfile         the service's image; fly.toml deploys it to Fly.io
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
 ```
@@ -979,9 +1043,10 @@ docs/pr/           pull request descriptions
   superseded; only slots change. The slot vocabulary is fixed and English.
 - LongMemEval is retrieval only, on the S version (about 50 sessions per question).
 - Dates are UTC days: "yesterday" said late at night in India can put a fact's start up to a day off.
-- The service listens on 127.0.0.1 with no authentication: it is one machine's local memory, not a
-  network service. One process owns a store; the stdio MCP server can't run beside the HTTP one on the
-  same store.
+- On a network the service needs API keys, which are static: rotating one means adding the new
+  entry, restarting, then removing the old one. Admission is global, so one busy key can take every
+  slot. One process, so one machine, owns a store: no replication, and a deploy is a short outage.
+  The stdio MCP server can't run beside the HTTP one on the same store.
 - Forgetting with erase rewrites the whole vector index file, so its cost grows with the store
   (see BENCH.md); bulk deletes should erase once at the end.
 - A model migration's progress lives in the service's memory. Stopped midway, the vectors backfilled
@@ -998,3 +1063,4 @@ docs/pr/           pull request descriptions
 | 5 | SQLite store, transactional outbox, deletes, crash tests | Done |
 | 6 | Agent memory: fact extraction, deduplication, facts that change over time | Done |
 | 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | Done |
+| 8 | Production: Docker image, API keys bound to owners, CI smoke test, deploy to Fly.io | Done |
