@@ -1,4 +1,5 @@
-# Every push to main and every pull request: install exactly what uv.lock pins, then run the whole test suite.
+# Every push to main and every pull request: install exactly what uv.lock pins, then run the whole test suite;
+# and build the Docker image, start it, and smoke-test it from outside.
 # The suite needs no network and no API key: the model and the Messages API are faked in the tests.
 name: tests
 
@@ -27,3 +28,30 @@ jobs:
         run: uv sync --locked --extra dense --extra service
       - name: Run the tests
         run: uv run pytest -q
+
+  image:
+    # The image the deploy runs, built from this commit, started with a fresh key and checked from outside
+    # by the same smoke test a deploy gets (src/memret/smoke.py).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Build the image
+        run: docker build -t memret:ci .
+      - name: Refuses to start without keys
+        run: |
+          if docker run --rm memret:ci; then echo "the image started without MEMRET_KEYS" && exit 1; fi
+      - name: Start it with a fresh key
+        run: |
+          KEY=$(docker run --rm memret:ci python -m memret.auth new --name ci --owner ci 2>entry.txt)
+          echo "::add-mask::$KEY"
+          echo "MEMRET_KEY=$KEY" >> "$GITHUB_ENV"
+          docker run -d --name memret -p 8000:8000 -v memret-ci:/data -e MEMRET_KEYS="[$(tail -1 entry.txt)]" memret:ci
+      - name: Smoke test
+        run: uv run --locked --no-dev --extra service python -m memret.smoke --url http://localhost:8000 --owner ci --searches 10
+      - name: The service's log, if anything failed
+        if: failure()
+        run: docker logs memret

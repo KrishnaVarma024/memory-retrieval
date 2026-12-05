@@ -79,8 +79,15 @@ class LocalModels:
 
 
 def download(spec: ModelSpec = BGE_SMALL, reranker: RerankerSpec | None = MINILM_L6) -> None:
-    """Fetch the pinned revisions into the Hugging Face cache, once, so the service can load them offline."""
+    """Fetch the pinned revisions into the Hugging Face cache, once, so the service can load them offline.
+
+    Only the files transformers loads: the model repositories also carry ONNX and OpenVINO exports, which
+    took a full snapshot past 2 GB. These six come to about 220 MB for both models."""
     from huggingface_hub import snapshot_download
-    snapshot_download(spec.name, revision=spec.revision)
+    snapshot_download(spec.name, revision=spec.revision, allow_patterns=MODEL_FILES)
     if reranker is not None:
-        snapshot_download(reranker.name, revision=reranker.revision)
+        snapshot_download(reranker.name, revision=reranker.revision, allow_patterns=MODEL_FILES)
+
+
+MODEL_FILES = ["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json",
+               "special_tokens_map.json", "vocab.txt"]

@@ -13,3 +13,6 @@ runs/
 .DS_Store
 .idea/
 .vscode/
+
+# API key lists (hashes only, but still not for the repo)
+keys.json

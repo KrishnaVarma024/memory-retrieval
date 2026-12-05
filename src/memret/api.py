@@ -5,6 +5,8 @@ an id (taken from an X-Request-ID header if the caller sent a sane one), and
 turns the service's exceptions into answers a client can act on:
 
     not ready, overloaded, timed out, store unavailable  503 + Retry-After
+    no key, or a key that isn't valid (keys configured)  401 + WWW-Authenticate
+    a key used for an owner it wasn't given; non-admin   403
     a turn that exists with other text                   409
     input the schema refused                             422
     anything else                                        500, logged with its traceback
@@ -33,6 +35,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from . import auth
+from .auth import Forbidden, Keys, bearer
 from .extract import iso_time
 from .pipeline import NothingToSearchWith, StoreUnavailable
 from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut, Trace
@@ -118,20 +122,31 @@ class RecallIn(BaseModel):
         return _time(v)
 
 
-def _error(status: int, code: str, message: str, request_id: str, retry_after: int | None = None) -> JSONResponse:
-    headers = {"X-Request-ID": request_id}
+def _error(status: int, code: str, message: str, request_id: str, retry_after: int | None = None,
+           extra_headers: dict[str, str] | None = None) -> JSONResponse:
+    headers = {"X-Request-ID": request_id, **(extra_headers or {})}
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
     return JSONResponse({"error": code, "message": message, "request_id": request_id}, status_code=status,
                         headers=headers)
 
 
-def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
+def create_app(service: Service, *, mcp: bool = True, keys: Keys | None = None) -> FastAPI:
+    """The HTTP app over `service`. keys: the accepted API keys (auth.py); None checks none, for loopback only."""
     mcp_server = None
     if mcp:
         from .mcp_tools import build_mcp
         mcp_server = build_mcp(service)
-        mcp_app = mcp_server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True)
+        # Without keys the server is for this machine, and the SDK's DNS-rebinding check (the Host header must
+        # name localhost) stops a web page from reaching it through a rebound domain. Behind a deployment the
+        # Host is the public name, which that check refuses (421); there every request needs a key instead,
+        # and a rebinding page can't send a key it doesn't know.
+        security = None
+        if keys is not None:
+            from mcp.server.transport_security import TransportSecuritySettings
+            security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+        mcp_app = mcp_server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True,
+                                                 transport_security=security)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -152,11 +167,31 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
             if service.state in ("ready", "failed", "starting"):
                 await service.stop()
 
-    app = FastAPI(title="memret", version="0.7.0", lifespan=lifespan,
+    app = FastAPI(title="memret", version="0.8.0", lifespan=lifespan,
                   description="Retrieval and long-term memory for AI agents (Phase 7 of memory-retrieval).")
     app.state.service = service
     if mcp_server is not None:
         app.mount("/mcp", mcp_app)
+
+    if keys is not None:
+        # Registered before `trace`, so it runs inside it: a refused request still gets an id and a log line.
+        @app.middleware("http")
+        async def authenticate(request: Request, call_next):
+            path = request.url.path
+            if path == "/health":  # liveness for the platform's checks: no owner data in it
+                return await call_next(request)
+            principal = keys.check(bearer(request.headers.get("authorization")) or "")
+            if principal is None:
+                return _error(401, "unauthorized", "send a valid key: Authorization: Bearer <key>", rid(request),
+                              extra_headers={"WWW-Authenticate": 'Bearer realm="memret"'})
+            request.state.key = principal.name
+            if path.startswith("/v1/admin") and not principal.admin:
+                return _error(403, "forbidden", f"key {principal.name!r} is not an admin key", rid(request))
+            token = auth.current.set(principal)  # the service checks owners against it, for HTTP and MCP alike
+            try:
+                return await call_next(request)
+            finally:
+                auth.current.reset(token)
 
     @app.middleware("http")
     async def trace(request: Request, call_next):
@@ -169,7 +204,8 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
         requests_log.info(json.dumps({
             "request_id": t.request_id, "method": request.method, "path": request.url.path,
             "status": response.status_code, "ms": round((time.perf_counter() - start) * 1000, 3),
-            "timings_ms": t.timings_ms, "degraded": getattr(request.state, "degraded", [])}))
+            "timings_ms": t.timings_ms, "degraded": getattr(request.state, "degraded", []),
+            "key": getattr(request.state, "key", None)}))  # the key's name, never the key
         return response
 
     def rid(request: Request) -> str:
@@ -202,6 +238,10 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
     @app.exception_handler(NothingToSearchWith)
     async def no_retriever(request: Request, err: NothingToSearchWith):
         return _error(503, "no_retriever", str(err), rid(request), retry_after=5)
+
+    @app.exception_handler(Forbidden)
+    async def forbidden(request: Request, err: Forbidden):
+        return _error(403, "forbidden", str(err), rid(request))
 
     @app.exception_handler(Conflict)
     async def conflict(request: Request, err: Conflict):

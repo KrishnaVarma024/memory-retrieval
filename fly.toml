@@ -1,0 +1,46 @@
+# Fly.io: one machine with 1 GB in Mumbai, the store on a volume, stopped when idle and started by the
+# next request. Deploy steps and costs: docs/design/08-production.md.
+#
+#   fly apps create <your-app-name>          # then put that name on the `app` line below
+#   fly volumes create memret_data --region bom --size 1
+#   fly secrets set MEMRET_KEYS="$(cat keys.json)"
+#   fly deploy --ha=false                    # one machine: SQLite has one writer, and the volume one owner
+
+app = "memret-kv"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[mounts]]
+  source = "memret_data"
+  destination = "/data"
+  # Fly snapshots the volume daily. A snapshot holds whatever was stored that day, forgotten text included,
+  # so keep them only two days: a forget is gone from every snapshot two days later.
+  snapshot_retention = 2
+
+[http_service]
+  internal_port = 8000
+  force_https = true              # TLS ends at Fly's edge; the app speaks HTTP inside Fly's network
+  auto_stop_machines = "stop"     # no traffic for a while: the machine stops and costs only its disk
+  auto_start_machines = true      # the next request starts it; /health answers 503 + Retry-After until ready
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    # Count requests, not connections, and let the app's own admission (4 running, 32 waiting, then 503 +
+    # Retry-After) decide, rather than the proxy holding requests back.
+    type = "requests"
+    soft_limit = 36
+    hard_limit = 64
+
+  [[http_service.checks]]
+    grace_period = "60s"          # models load before /health says 200
+    interval = "30s"
+    method = "GET"
+    path = "/health"
+    timeout = "5s"
+
+[[vm]]
+  memory = "1gb"                  # the two models need about 520 MB; 512 MB machines run out
+  cpu_kind = "shared"
+  cpus = 1

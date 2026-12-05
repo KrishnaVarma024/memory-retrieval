@@ -23,6 +23,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from .auth import Forbidden
 from .pipeline import NothingToSearchWith, StoreUnavailable
 from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut
 
@@ -34,6 +35,7 @@ _ANTICIPATED = {
     TimedOut: "the memory service took too long; try again (writes are safe to repeat)",
     StoreUnavailable: "the memory store reported an error; try again later",
     NothingToSearchWith: "search is unavailable right now; try again later",
+    Forbidden: "this connection's key may not do that; ask for a key that covers this owner",
     Conflict: "that conflicts with what is stored",
     Invalid: "invalid input",
     ValueError: "invalid input",
@@ -64,7 +66,7 @@ def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
     if not root.handlers:
         root.addHandler(placeholder)
     try:
-        server = MCPServer("memret", instructions=INSTRUCTIONS, version="0.7.0", lifespan=lifespan)
+        server = MCPServer("memret", instructions=INSTRUCTIONS, version="0.8.0", lifespan=lifespan)
     finally:
         root.removeHandler(placeholder)
 
