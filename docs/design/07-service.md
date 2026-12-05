@@ -274,39 +274,64 @@ marker too.
 ## Results
 
 The numbers are in [BENCH.md](../../BENCH.md), all written by
-`uv run python -m memret.loadtest run` and laid out by `... report`.
+`uv run python -m memret.loadtest run` and laid out by `... report`. Two
+machines ran it at 100,000 chunks: the MacBook Phase 0 names, Apple M2 (8 CPUs, 16 GB),
+and the build machine, 2 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), no GPU.
 
-On the build machine, 2 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), no GPU, at 100,000 chunks (BENCH.md has every table):
-
-| Search, p95 over HTTP at one client | Measured | Target | |
+| Search, p95 over HTTP at one client | Apple M2 | 2 CPUs | Target |
 | --- | --- | --- | --- |
-| Full pipeline | 186 ms | 250 ms | met, but the reranker read 1.4 of its 10 candidates a query: on 2 CPUs the budget has little room left after embedding and retrieval |
-| No reranker | 58.3 ms | 50 ms | missed: embedding the query alone takes 36.0 ms at p95 here |
+| Full pipeline | 160 ms, all 10 candidates reranked | 186 ms, 1.4 of 10 candidates reranked | 250 ms: met on both |
+| No reranker | 22.8 ms | 58.3 ms | 50 ms: met on the M2; missed on 2 CPUs, where embedding the query alone takes 36.0 ms at p95 |
 
-The read path in-process, p95: embed 36.0 ms, keyword 8.8 ms,
-vector 17.0 ms, fusion 0.5 ms, fetching the texts
-0.3 ms. Keyword search reading its postings from SQLite took
-285 ms at p95 on the same store, from the in-memory copy
-4.7 ms, with identical scores on every query.
+Phase 0's gate is the MacBook, and both targets are met there, the full
+pipeline with the reranker reading every candidate it planned to. The 2-CPU
+machine meets the 250 ms target only by reranking 1.4 of 10
+candidates: the budget did its job, and the answer is worse for it.
 
-Under load it answers about 21.5 searches a second without the reranker; there is one
-models thread, so that is what 2 CPUs can embed. At 64 clients on the full pipeline the
-bound keeps the median at 2.0 s (Little's law: 36 inside /
-17.9 a second), where an unbounded queue gives 3.4 s
-(64 / 18.7); 560 requests were refused, the 28 clients beyond the
-bound each told about once a second to come back. A refusal does no work, yet took
-98.1 ms at p95: with both CPUs busy with inference, the event loop
-waits for CPU too.
+The read path in-process on the M2, p95: embed 15.7 ms, keyword
+4.3 ms, vector 4.4 ms, fusion 0.2 ms, fetching
+the texts 1.8 ms, reranking 10 candidates
+143 ms. Keyword search reading
+its postings from SQLite took 197 ms at p95 on the same store
+(285 ms on 2 CPUs), from the in-memory copy
+2.1 ms (4.7 ms), with identical scores on
+every query.
 
-Writes: remembering a turn 64.8 ms median, forgetting one
-15.3 ms, forgetting with erase 710 ms (it rewrites
-the 147 MB vector index file). A backup took 12.5 s for
-689 MB, a restore 11.8 s, reopening the restored store (rebuilding its
-vector index) 5.7 s; the drill passed: table counts matched and every search answered. A service process
-goes from start to ready in 16.7 s.
+Under load the M2 answers about 46.7 to 52.9 searches a second
+without the reranker whether 1 client asks or 64: one request at a time
+already keeps the service as busy as it gets, so more clients only wait
+longer. The two threads should let one query's embedding overlap another's
+retrieval; they barely do. The likely reason is Python's GIL, which the
+models thread and the engine thread share; it isn't measured yet.
 
-Phase 0 judges the targets on the MacBook. Its run is the second machine in BENCH.md once made
-(`uv run python -m memret.loadtest run`, then `report`).
+The full pipeline sheds reranking as the queue fills, because the budget's
+clock starts when a request arrives and waiting in the queue spends it: no
+answer degraded at one client, 78 of 185 at two, all 1,049 at sixteen, while
+throughput climbs from 7.0 to 51.9 a second. The service
+gives up quality before it gives up requests. At 64 clients the bound keeps
+the median at 0.7 s (Little's law: 36 inside / 49.6 a second),
+where an unbounded queue gives 1.2 s (64 / 51.1); 560
+requests were refused, the 28 clients beyond the bound each told about once a
+second to come back. A refusal does no work, yet took
+57.0 ms at p95 (98.1 ms on 2 CPUs): the event loop that
+refuses waits its turn too.
+
+Writes on the M2: remembering a turn 24.2 ms median, forgetting one
+18.1 ms, forgetting with erase 226 ms (it rewrites the
+147 MB vector index file). A backup took 37.6 s for
+689 MB, a restore 15.9 s, reopening the restored store (rebuilding its
+vector index) 11.6 s; the drill passed: table counts matched and every search
+answered. A service process goes from start to ready in
+12.1 s.
+
+Work that is mostly SQLite's own is the exception: slower on the M2 than on
+2 CPUs, where everything else is faster. Per query, fetching the texts
+(1.8 ms at p95 against 0.3 ms) and forgetting a turn (18.1 ms median against
+15.3 ms); in bulk, the backup (37.6 s against 12.5 s), reopening the
+restored store (11.6 s against 5.7 s) and loading the postings into memory
+(7.9 s against 4.2 s). Not investigated. The machines run different Python builds
+(3.12.0 and 3.13.18), so possibly different SQLite libraries; the
+load test now records the SQLite version, so the next run can tell.
 
 ## Where this departs from Phase 0
 
@@ -317,7 +342,7 @@ Phase 0 judges the targets on the MacBook. Its run is the second machine in BENC
 | The worker as a background thread | Maintenance as a task that runs on the engine thread | The store has one thread; maintenance takes turns with requests instead of locking against them |
 | L1: an extraction failure adds an outbox row | Phase 6's own extraction queue, run by the service's extraction loop | As Phase 6 decided |
 | "Tracing" | A request id, per-stage timings in every response and one JSON log line per request | Phase 0's "our own timing records"; OpenTelemetry would add a collector to run |
-| Latency on "your MacBook" | Measured on the build machine first (2 CPUs); the MacBook run is the gate | The same command writes a JSON per machine; BENCH.md shows each |
+| Latency on "your MacBook" | Measured on the MacBook (Apple M2) and on the 2-CPU build machine; the MacBook is the gate | The same command writes a JSON per machine; BENCH.md shows each |
 
 ## The four questions
 
@@ -365,8 +390,11 @@ records, once there is a collector to send them to.
 
 ## Limits
 
-- The latency targets are Phase 0's "on your MacBook". BENCH.md also has the
-  build machine's numbers (2 CPUs, no GPU), which are not the target.
+- The latency targets are Phase 0's "on your MacBook": met there. BENCH.md also
+  has the build machine's numbers (2 CPUs, no GPU), which miss the no-reranker
+  target and meet the full one only by skipping most of the reranking.
+- Work that is mostly SQLite's own (fetching texts, forgetting, backup, reopening,
+  loading the postings) ran slower on the M2 than on 2 CPUs, unexplained (see Results).
 - The load generator is closed-loop and runs on the same machine as the
   service. A closed loop waits for each answer before sending the next
   request, so when the service slows down, the clients slow down with it, and

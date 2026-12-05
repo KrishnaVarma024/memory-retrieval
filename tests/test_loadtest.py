@@ -80,3 +80,18 @@ def test_bench_md_says_met_or_missed_from_the_numbers_alone(tmp_path):
     assert "read 9.5 of 10" in full and "cut it short" not in full
     assert plain.count("**met**") == 1 and "p95 40.0 ms" in plain
     assert "## Apple M2 Pro (Darwin)" in text and "## Some Linux box (Darwin)" in text
+
+
+def test_bench_md_says_when_every_candidate_was_reranked_and_which_sqlite(tmp_path):
+    run = fake_run("Apple M2", 160.0, 22.0)
+    run["pipeline"]["rerank_within_budget"]["mean_reranked"] = 10.0
+    run["machine"]["sqlite"] = "3.53.1"
+    older = fake_run("Older box", 160.0, 22.0)  # a JSON written before the load test recorded SQLite's version
+    (tmp_path / "bench-a.json").write_text(json.dumps(run))
+    (tmp_path / "bench-b.json").write_text(json.dumps(older))
+    write_bench([tmp_path / "bench-a.json", tmp_path / "bench-b.json"], tmp_path / "BENCH.md")
+    text = (tmp_path / "BENCH.md").read_text()
+    full = next(line for line in text.splitlines() if line.startswith("| Search, full"))
+    assert full.count("read all 10 candidates every query") == 1 and "read 9.5 of 10" in full
+    assert "Python 3.12, SQLite 3.53.1, torch" in text and "Python 3.12, torch" in text
+    assert "sheds quality before it sheds requests" in text

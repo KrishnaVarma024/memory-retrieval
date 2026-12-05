@@ -37,6 +37,7 @@ import asyncio
 import json
 import os
 import platform
+import sqlite3
 import subprocess
 import sys
 import time
@@ -97,7 +98,7 @@ def embed_corpus(texts: list[str], *, root: Path = DATA / "cache", progress=True
 def machine() -> dict:
     """What the numbers were measured on: they mean nothing without it."""
     info = {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version(),
-            "cpus": os.cpu_count()}
+            "cpus": os.cpu_count(), "sqlite": sqlite3.sqlite_version}
     try:
         if sys.platform == "darwin":
             info["cpu"] = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,

@@ -21,7 +21,7 @@ def _f(x, unit="") -> str:
 
 def _machine(m: dict) -> str:
     return (f"{m.get('cpu', '?')}, {m.get('cpus')} logical CPUs, {m.get('memory_gb')} GB RAM, {m.get('system')} "
-            f"{m.get('machine')}, Python {m.get('python')}, torch {m.get('torch', '?')} "
+            f"{m.get('machine')}, Python {m.get('python')}{', SQLite ' + m['sqlite'] if m.get('sqlite') else ''}, torch {m.get('torch', '?')} "
             f"({m.get('torch_threads')} threads)")
 
 
@@ -54,7 +54,8 @@ def write_bench(paths: list[Path], out: Path) -> None:
             cell = f"p95 {_f(p95, ' ms')} over HTTP, {_f(inproc, ' ms')} in-process: {verdict}"
             if key == "search_full":  # a budget met by skipping the reranker isn't the same result
                 read = r["pipeline"][mode]["mean_reranked"]
-                cell += f"; the reranker read {read:.1f} of 10 candidates a query"
+                cell += ("; the reranker read all 10 candidates every query" if read >= 9.95
+                         else f"; the reranker read {read:.1f} of 10 candidates a query")
                 if read < 9.5:
                     cell += " (the budget cut it short: see below)"
             cells.append(cell)
@@ -123,7 +124,10 @@ def _section(r: dict) -> list[str]:
                          f"{_f(ref.get('p95'), ' ms') if ref else '–'} | {lv['degraded']} |")
         lines.append("")
     lines += ["On the full pipeline, a degraded answer is almost always the reranker reading fewer than its 10 "
-              "candidates (`partially_reranked` or `not_reranked`), because the budget had no room for more.", ""]
+              "candidates (`partially_reranked` or `not_reranked`), because the budget had no room for more. "
+              "The budget's clock starts when a request arrives, so time spent waiting in the queue counts "
+              "against it: the more clients, the less reranking, and throughput climbs toward the no-reranker "
+              "rate. Under load the service sheds quality before it sheds requests.", ""]
     bounded = r["http"]["search_full"]["levels"][-1]
     unbounded = r["http"]["search_full_unbounded_queue"]["levels"][-1]
     lines += ["### What the bound on the queue buys", "",
