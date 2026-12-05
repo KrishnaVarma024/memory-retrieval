@@ -78,6 +78,7 @@ class Retrieved:
     candidates: CandidateSet
     chunks: dict[int, StoredChunk]
     degraded: list[str] = field(default_factory=list)
+    turns: dict[int, tuple] = field(default_factory=dict)  # chat turns among the chunks' documents (the service fills it)
 
 
 @dataclass(frozen=True)
