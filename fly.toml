@@ -1,13 +1,14 @@
-# Fly.io: one machine with 1 GB in Mumbai, the store on a volume, stopped when idle and started by the
-# next request. Deploy steps and costs: docs/design/08-production.md.
+# Fly.io: one machine with 1 GB in Singapore, the store on a volume, stopped when idle and started by the
+# next request. Deploy steps and costs: docs/design/08-production.md. (Mumbai, bom, is closer to India but
+# isn't offered to new organizations: `fly platform regions` lists sin as the nearest.)
 #
 #   fly apps create <your-app-name>          # then put that name on the `app` line below
-#   fly volumes create memret_data --region bom --size 1
+#   fly volumes create memret_data --region sin --size 1 --snapshot-retention 2
 #   fly secrets set MEMRET_KEYS="$(cat keys.json)"
 #   fly deploy --ha=false                    # one machine: SQLite has one writer, and the volume one owner
 
 app = "memret-kv"
-primary_region = "bom"
+primary_region = "sin"
 
 [build]
   dockerfile = "Dockerfile"
@@ -16,7 +17,8 @@ primary_region = "bom"
   source = "memret_data"
   destination = "/data"
   # Fly snapshots the volume daily. A snapshot holds whatever was stored that day, forgotten text included,
-  # so keep them only two days: a forget is gone from every snapshot two days later.
+  # so keep them only two days: a forget is gone from every snapshot two days later. This line applies only
+  # to a volume fly deploy creates; one made with `fly volumes create` takes --snapshot-retention instead.
   snapshot_retention = 2
 
 [http_service]

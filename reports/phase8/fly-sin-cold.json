@@ -1,0 +1,45 @@
+{
+  "target": "memret-kv.fly.dev",
+  "when": "2026-12-05T21:23:38+00:00",
+  "from": {
+    "system": "Darwin",
+    "machine": "arm64"
+  },
+  "startup": {
+    "ready_seconds": 33.6,
+    "first_response": {
+      "status": 200,
+      "seconds": 33.6
+    },
+    "not_ready_answers": 0,
+    "connection_errors": 0,
+    "model": "BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a|cls|max512|l2"
+  },
+  "checks": {
+    "no key is refused (401)": true,
+    "another owner is refused (403)": true,
+    "remember a turn": true,
+    "search finds it": true,
+    "30 searches answered": true,
+    "forget it (erase)": true,
+    "search no longer finds it": true
+  },
+  "passed": true,
+  "latency_ms": {
+    "search_at_client": {
+      "p50": 99.0,
+      "p95": 102.4,
+      "p99": 104.6,
+      "n": 30
+    },
+    "search_at_server": {
+      "p50": 43.2,
+      "p95": 45.6,
+      "p99": 47.7,
+      "n": 30
+    },
+    "remember_at_client": 114.1,
+    "forget_erase_at_client": 60.8
+  },
+  "search_mean_reranked": 0.0
+}
