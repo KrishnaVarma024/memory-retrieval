@@ -53,7 +53,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(message)s")
 
     from .models import LocalModels
-    from .rerank import SHIPPED as SHIPPED_RERANK
+    from .rerank import MINILM_L6, SHIPPED as SHIPPED_RERANK
     from .service import Service, Settings
 
     extractor = None
@@ -63,7 +63,7 @@ def main() -> None:
             p.error("--extract needs ANTHROPIC_API_KEY in the environment")
         extractor = ClaudeExtractor()
     rerank = None if args.no_rerank else SHIPPED_RERANK
-    models = LocalModels(reranker=None if args.no_rerank else LocalModels().reranker_spec)
+    models = LocalModels(reranker=None if args.no_rerank else MINILM_L6)
     settings = Settings(home=args.home, max_running=args.max_running, max_waiting=args.max_waiting,
                         timeout_s=args.timeout, search_budget_ms=args.budget_ms, rerank=rerank)
     service = Service(settings, models, extractor=extractor)

@@ -17,6 +17,7 @@ A tool that fails returns the error as text the agent can read and act on
 from __future__ import annotations
 
 import functools
+import logging
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -57,7 +58,15 @@ something: it deletes it everywhere, including from the files on disk."""
 
 def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
     """The tools over `service`. lifespan: for stdio, where the MCP server's life is the service's."""
-    server = MCPServer("memret", instructions=INSTRUCTIONS, version="0.7.0", lifespan=lifespan)
+    # MCPServer calls logging.basicConfig (a rich console handler at INFO) unless the root logger already has a
+    # handler. A library mustn't configure its host's logging, so it gets a placeholder for that moment.
+    root, placeholder = logging.getLogger(), logging.NullHandler()
+    if not root.handlers:
+        root.addHandler(placeholder)
+    try:
+        server = MCPServer("memret", instructions=INSTRUCTIONS, version="0.7.0", lifespan=lifespan)
+    finally:
+        root.removeHandler(placeholder)
 
     @server.tool(structured_output=True, description="Search the owner's stored documents and past chat turns. Returns the best "
                              "passages with where each came from and why it ranked where it did.")
