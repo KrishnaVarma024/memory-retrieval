@@ -132,11 +132,12 @@ class Engine:
     @classmethod
     def open(cls, db_path: str | Path, index_path: str | Path, model: ModelSpec, embed: Embed, *,
              k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT, synchronous: str = "FULL",
-             fullfsync: bool | None = None) -> Engine:
+             fullfsync: bool | None = None, postings_in_memory: bool = True) -> Engine:
         crashpoints.hit("engine.open")
         lock_fd = _lock(Path(f"{index_path}.lock"))
         try:
-            store = Store(db_path, model, analyzer=analyzer, synchronous=synchronous, fullfsync=fullfsync)
+            store = Store(db_path, model, analyzer=analyzer, synchronous=synchronous, fullfsync=fullfsync,
+                          postings_in_memory=postings_in_memory)
             try:
                 index, recovery = recover(store, Path(index_path))
             except BaseException:
@@ -248,7 +249,7 @@ class Engine:
                            allowed: np.ndarray | None = None) -> KeywordHits:
         b_ids, b_scores = self.store.bm25_arrays(self.analyzer(query_text), self.k1, self.b)
         if owner_id is not None and len(b_ids):
-            mine = np.isin(b_ids, np.fromiter(self.store.live(b_ids.tolist(), owner_id), dtype=np.int64))
+            mine = self.store.live_mask(b_ids, owner_id)
             b_ids, b_scores = b_ids[mine], b_scores[mine]
         if allowed is not None and len(b_ids):
             keep = np.isin(b_ids, allowed)

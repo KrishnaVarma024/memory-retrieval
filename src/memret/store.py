@@ -70,6 +70,7 @@ import numpy as np
 
 from . import crashpoints
 from .embed import ModelSpec
+from .postings import Postings
 from .text import DEFAULT, Analyzer
 
 SCHEMA_VERSION = 3
@@ -342,7 +343,8 @@ class Store:
     """The SQLite database behind the memory framework. One connection, one thread."""
 
     def __init__(self, path: str | Path, model: ModelSpec, *, analyzer: Analyzer = DEFAULT,
-                 synchronous: str = "FULL", secure_delete: bool = True, fullfsync: bool | None = None):
+                 synchronous: str = "FULL", secure_delete: bool = True, fullfsync: bool | None = None,
+                 postings_in_memory: bool = False):
         """fullfsync: on macOS, plain fsync() leaves the write in the drive's cache, where a power cut
         loses it; F_FULLFSYNC flushes the cache too. Default: on whenever synchronous is FULL or EXTRA.
         Elsewhere SQLite ignores it."""
@@ -365,8 +367,12 @@ class Store:
         self._txn_terms: dict[str, int] = {}  # terms this transaction inserted or looked up
         self._txn_dropped: set[str] = set()  # terms this transaction deleted
         self._term_ids: dict[str, int] = {}  # committed term -> id, filled lazily
+        self._txn_postings: tuple[list, list, list, list] = ([], [], [], [])  # added, removed, chunks in, chunks out
+        self._mem: Postings | None = None
+        self._writing = False  # a write transaction is open: its changes aren't in the in-memory copy yet
         self._migrate()
         self.model_id = self._register_model(model)
+        self._mem = Postings(self.con) if postings_in_memory else None  # postings.py: derived, never ahead
 
     def close(self) -> None:
         self.con.close()
@@ -514,10 +520,11 @@ class Store:
         if self._in_txn:
             raise RuntimeError("transactions don't nest")
         self.con.execute("BEGIN IMMEDIATE")
-        self._in_txn = True
+        self._in_txn = self._writing = True
         added: dict[str, int] = {}
         removed: set[str] = set()
         self._txn_terms, self._txn_dropped = added, removed
+        postings = self._txn_postings = ([], [], [], [])
         try:
             yield
             if crash_label:
@@ -528,12 +535,18 @@ class Store:
                 self.con.execute("ROLLBACK")
             raise
         finally:
-            self._in_txn = False
+            self._in_txn = self._writing = False
             self._txn_terms, self._txn_dropped = {}, set()
+            self._txn_postings = ([], [], [], [])
         # Only now are the term ids real: a rolled-back transaction's new terms never existed.
         self._term_ids.update(added)
         for term in removed:
             self._term_ids.pop(term, None)
+        if self._mem is not None and any(postings):  # and only now does the in-memory copy change
+            try:
+                self._mem.apply(*postings)
+            except Exception:  # noqa: BLE001 - a copy we can't trust is dropped: SQLite answers, slower
+                self._mem = None
         if crash_label:
             crashpoints.hit(f"{crash_label}.committed")
 
@@ -698,6 +711,9 @@ class Store:
             self.con.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(term_ids[t],) for t in counts if t not in new])
             self.con.executemany("INSERT INTO postings(term_id, chunk_id, tf, n_terms) VALUES (?, ?, ?, ?)",
                                  [(term_ids[t], chunk_id, tf, len(terms)) for t, tf in counts.items()])
+            if self._mem is not None:
+                self._txn_postings[0].extend((term_ids[t], chunk_id, tf) for t, tf in counts.items())
+                self._txn_postings[2].append((chunk_id, doc.owner_id, len(terms)))
             nonempty += bool(terms)
             total += len(terms)
             key = cache_key(self.model.fingerprint, text)
@@ -739,7 +755,11 @@ class Store:
             return []
         ids = [r[0] for r in rows]
         marks = ",".join("?" * len(ids))
-        term_ids = [r[0] for r in self.con.execute(f"SELECT term_id FROM postings WHERE chunk_id IN ({marks})", ids)]
+        pairs = self.con.execute(f"SELECT term_id, chunk_id FROM postings WHERE chunk_id IN ({marks})", ids).fetchall()
+        term_ids = [t for t, _ in pairs]
+        if self._mem is not None:
+            self._txn_postings[1].extend(pairs)
+            self._txn_postings[3].extend(ids)
         self.con.execute(f"DELETE FROM postings WHERE chunk_id IN ({marks})", ids)
         for term_id, n in Counter(term_ids).items():
             left = self.con.execute("UPDATE terms SET df = df - ? WHERE id = ? AND df > ? RETURNING df", (n, term_id, n)).fetchone()
@@ -802,20 +822,49 @@ class Store:
                 row = self.con.execute("SELECT id, df FROM terms WHERE term = ?", (term,)).fetchone()
                 if row is None:
                     continue
-                post = self.con.execute("SELECT chunk_id, tf, n_terms FROM postings WHERE term_id = ? ORDER BY chunk_id",
-                                        (row[0],)).fetchall()
-                flat = np.fromiter(chain.from_iterable(post), dtype=np.int64, count=3 * len(post)).reshape(-1, 3)
-                tf, dl = flat[:, 1].astype(np.float64), flat[:, 2].astype(np.float64)
+                if self._mem is not None and not self._writing:  # the same rows, from the in-memory copy
+                    chunk_ids, tf_i, dl_i = self._mem.postings(row[0])
+                else:
+                    post = self.con.execute("SELECT chunk_id, tf, n_terms FROM postings WHERE term_id = ? "
+                                            "ORDER BY chunk_id", (row[0],)).fetchall()
+                    flat = np.fromiter(chain.from_iterable(post), dtype=np.int64, count=3 * len(post)).reshape(-1, 3)
+                    chunk_ids, tf_i, dl_i = flat[:, 0], flat[:, 1], flat[:, 2]
+                tf, dl = tf_i.astype(np.float64), dl_i.astype(np.float64)
                 idf = np.log1p((n - row[1] + 0.5) / (row[1] + 0.5))
                 weights = idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avg_len))
-                parts.append((flat[:, 0], qtf * weights))
+                parts.append((chunk_ids, qtf * weights))
         if not parts:
             return np.empty(0, dtype=np.int64), np.empty(0)
+        if self._mem is not None and not self._writing:
+            # Chunk ids are small dense integers, so accumulate into an array indexed by id: no sort to find
+            # the union (np.unique over every posting was most of a query's time at 100,000 chunks). Each
+            # chunk still starts at 0.0 and gets each term's weight in the same order: the same bits.
+            size = len(self._mem.owner)
+            dense = np.zeros(size)
+            hit = np.zeros(size, dtype=bool)
+            for chunk_ids, w in parts:
+                dense[chunk_ids] += w
+                hit[chunk_ids] = True
+            ids = np.flatnonzero(hit)
+            return ids, dense[ids]
         ids = np.unique(np.concatenate([p[0] for p in parts]))
         scores = np.zeros(len(ids))
         for chunk_ids, w in parts:  # a term names each chunk once, so this += never loses an update
             scores[np.searchsorted(ids, chunk_ids)] += w
         return ids, scores
+
+    def live_mask(self, chunk_ids: np.ndarray, owner_id: int | None = None) -> np.ndarray:
+        """For each chunk id, whether it exists (and belongs to owner_id, if given). Vectorised when the
+        postings are in memory: one comparison instead of a query per 500 ids."""
+        if self._mem is not None and not self._writing:
+            return self._mem.live_mask(chunk_ids, owner_id)
+        ids = np.asarray(chunk_ids, dtype=np.int64)
+        return np.isin(ids, np.fromiter(self.live(ids.tolist(), owner_id), dtype=np.int64)) if len(ids) \
+            else np.zeros(0, dtype=bool)
+
+    def postings_problems(self) -> list[str]:
+        """How the in-memory postings differ from SQLite's ([] if equal, or if they aren't kept in memory)."""
+        return [] if self._mem is None else self._mem.check(self.con)
 
     def live(self, chunk_ids: Sequence[int], owner_id: int | None = None) -> set[int]:
         """Which of these chunks still exist (and belong to owner_id, if given)."""
