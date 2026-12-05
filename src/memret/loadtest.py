@@ -171,6 +171,11 @@ def bench_pipeline(home: Path, models, queries: list[str], owner: str = "load", 
     out = {}
     try:
         owner_id = engine.store.owner_id(owner)
+        sample = [t for (t,) in engine.store.con.execute(
+            "SELECT text FROM chunks WHERE id IN (SELECT id FROM chunks ORDER BY random() LIMIT 40)")]
+        cost = models.calibrate(sample)  # as the service does at start: alone, on the store's own chunks
+        out["cost_model"] = {"fixed_ms": round(cost.fixed_ms, 3), "per_token_ms": round(cost.per_token_ms, 5),
+                             "margin": round(cost.margin, 3)}
         modes = {"no_rerank": {}, "rerank_within_budget": dict(encoder=models.encoder, rerank=RERANK, cost=models.cost,
                                                                budget_ms=BUDGET_MS),
                  "rerank_unbounded": dict(encoder=models.encoder, rerank=RERANK)}

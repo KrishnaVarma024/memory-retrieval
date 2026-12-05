@@ -7,10 +7,14 @@ HF_HUB_OFFLINE set before Hugging Face's libraries are imported, loading never
 even checks the hub for a newer revision, so "nothing leaves the machine"
 holds by construction, not by luck.
 
-Loading warms each model with one call (the first call is always slow) and
-fits the reranker's cost model on this machine. The cost model is what lets
-reranking stop in time for the latency budget, and it is only true for the
-hardware it was fitted on, so it is fitted at every start rather than shipped.
+Loading warms each model with one call (the first call is always slow).
+The reranker's cost model is what lets reranking stop in time for the latency
+budget, and it is only true for the machine and the data it was fitted on, so
+it is fitted at every start (calibrate), by the service, once the store is
+open: on pairs made from the store's own chunks, with nothing else running.
+The first load test fitted it while the store was opening on the other thread,
+and the contended timings made every batch look too slow to fit the budget:
+the service then reranked nothing.
 """
 
 from __future__ import annotations
@@ -55,8 +59,17 @@ class LocalModels:
         self.embed(["warm up"])
         if self.reranker_spec is not None:
             self.encoder = CrossEncoder(self.reranker_spec, self.rerank.max_length, batch_size=self.rerank_batch)
-            pairs = [(_WARM_QUERY, d) for d in _WARM_DOCS] * 2
-            self.cost = fit_cost_model(self.encoder, pairs)  # warms the reranker too
+            self.encoder.forward(self.encoder.tokenize([(_WARM_QUERY, d) for d in _WARM_DOCS[:self.rerank_batch]]))
+
+    def calibrate(self, texts: list[str]) -> CostModel | None:
+        """Fit the reranker's cost model on pairs of a typical question with these texts (the store's own chunks),
+        timed on this machine. Call it with nothing else running. Fewer than two batches of texts: padded with
+        built-in ones."""
+        if self.encoder is None:
+            return None
+        texts = list(texts) + _WARM_DOCS[:max(0, 2 * self.rerank_batch - len(texts))]
+        self.cost = fit_cost_model(self.encoder, [(_WARM_QUERY, t) for t in texts], margin_quantile=0.95)
+        return self.cost
 
     def embed(self, texts: list[str]) -> np.ndarray:
         return self.embedder.encode(list(texts))

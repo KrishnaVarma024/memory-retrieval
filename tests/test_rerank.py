@@ -167,6 +167,21 @@ def test_the_cost_model_recovers_the_cost_line(clock):
     assert model.predict(100) == pytest.approx(57.0)
 
 
+def test_a_margin_plans_for_the_slow_batches_not_the_typical_ones(clock):
+    class Jittery(FakeEncoder):  # every fifth pass takes 1.6 times as long
+        def forward(self, encoded):
+            out = super().forward(encoded)
+            if self.forwards % 5 == 0:
+                self.clock.now += 0.6 * (self.fixed_ms + self.per_token_ms * encoded["input_ids"].size) / 1000
+            return out
+    pairs = [("heart rate", d) for d in DOCS]
+    plain = fit_cost_model(Jittery(clock, {}, batch_size=4, fixed_ms=7.0, per_token_ms=0.5), pairs)
+    careful = fit_cost_model(Jittery(clock, {}, batch_size=4, fixed_ms=7.0, per_token_ms=0.5), pairs,
+                             margin_quantile=0.95)
+    assert plain.margin == 1.0 and careful.margin > 1.3
+    assert careful.predict(100) == pytest.approx(careful.margin * (careful.fixed_ms + 100 * careful.per_token_ms))
+
+
 def test_without_a_budget_the_searcher_matches_reranking_offline(hybrid, clock):
     enc = FakeEncoder(clock, table())
     config = RerankConfig(candidates=4, max_length=16, weight=1.0)

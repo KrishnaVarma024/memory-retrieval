@@ -84,8 +84,13 @@ def _section(r: dict) -> list[str]:
         lines.append(f"| {stage[:-3]} | " + " | ".join(cells) + " |")
     within = p["rerank_within_budget"]
     deg = ", ".join(f"{k} {v}" for k, v in within["degraded"].items()) or "none"
+    cost = p.get("cost_model")
+    fitted = (f" The cost model it plans with, fitted at start on 40 of the store's own chunks: "
+              f"({cost['fixed_ms']} ms + {cost['per_token_ms']} ms a token) × {cost.get('margin', 1.0)}, the margin "
+              f"that covers 95% of the batches it timed." if cost else "")
     lines += ["", f"Within the budget the reranker read {within['mean_reranked']} candidates a query on average "
-                  f"(of 10 planned); degraded answers: {deg}. Without a budget it always reads 10.", ""]
+                  f"(of 10 planned, in batches of 5); degraded answers: {deg}. Without a budget it always reads 10."
+                  + fitted, ""]
     lines += ["### Under load", "",
               "`memret.serve` in a process of its own on 127.0.0.1, the clients in another; closed loop: each client "
               "sends its next search when the last answer arrives (or, after a 503, when Retry-After says), for 20 "

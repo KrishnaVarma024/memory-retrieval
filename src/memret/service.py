@@ -171,6 +171,12 @@ class Service:
         self._admission = Admission(self.settings.max_running, self.settings.max_waiting)
         try:
             await asyncio.gather(self._call(self._models, self.models.load), self._call(self._engine, self._open))
+            calibrate = getattr(self.models, "calibrate", None)
+            if calibrate is not None and self.models.encoder is not None:
+                # Timed alone, after the store has opened, on the store's own chunks: a cost model fitted while
+                # the other thread loaded the store made every batch look too slow, and nothing was reranked.
+                texts = await self._call(self._engine, self._sample_texts, 40)
+                await self._call(self._models, calibrate, texts)
         except BaseException:
             self.state = "failed"
             raise
@@ -201,6 +207,10 @@ class Service:
                                   self._embed_from_engine_thread, synchronous=self.settings.synchronous)
         self.memory = Memory(self.engine, self.extractor, clock=self.clock,
                              embed_query=lambda q: self._embed_from_engine_thread([q])[0])
+
+    def _sample_texts(self, n: int) -> list[str]:  # engine thread
+        return [t for (t,) in self.engine.store.con.execute(
+            "SELECT text FROM chunks WHERE id IN (SELECT id FROM chunks ORDER BY random() LIMIT ?)", (n,))]
 
     def _close(self) -> None:  # engine thread
         try:
@@ -526,6 +536,10 @@ class Service:
                                "reranker": None if self.models.encoder is None or self.settings.rerank is None
                                else self.settings.rerank.label(),
                                "extraction": "on" if self.extractor is not None else "off",
+                               "rerank_cost_model": None if getattr(self.models, "cost", None) is None else {
+                                   "fixed_ms": round(self.models.cost.fixed_ms, 3),
+                                   "per_token_ms": round(self.models.cost.per_token_ms, 5),
+                                   "margin": round(self.models.cost.margin, 3)},
                                "counts": dict(self.counts)}
         if self._admission is not None:
             out["admission"] = {"running": self._admission.active, "waiting": self._admission.queued,
