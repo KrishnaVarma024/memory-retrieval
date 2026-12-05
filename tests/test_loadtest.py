@@ -33,6 +33,15 @@ def test_the_bulk_load_stores_turns_exactly_as_remember_does(tmp_path):
         e.close()
 
 
+def test_keyword_search_two_ways_gives_identical_scores(tmp_path):
+    from memret.loadtest import bench_keyword
+    turns = [CorpusTurn("s", i, "user", f"turn {i} about topic {i % 3} and more {i % 5}", "2026-01-01T00:00:00Z")
+             for i in range(40)]
+    build_store(tmp_path / "home", turns, embed([t.text for t in turns], BGE_SMALL.dim))
+    out = bench_keyword(tmp_path / "home", ["topic 1", "more 4 about", "nothing here"])
+    assert out["identical"] is True and out["queries"] == 3 and out["memory"]["latency_ms"]["n"] == 3
+
+
 def fake_run(cpu, full_p95, plain_p95):
     level = lambda c, p95: {"concurrency": c, "seconds": 20.0, "answered": 100, "throughput_per_s": 5.0,  # noqa: E731
                             "latency_ms": {"p50": p95 / 2, "p95": p95, "p99": p95 * 1.2, "mean": p95 / 2, "n": 100},

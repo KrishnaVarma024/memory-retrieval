@@ -66,10 +66,10 @@ def _section(r: dict) -> list[str]:
     lines = ["", f"## {_short(m)}", "", f"{_machine(m)}. Measured {r['when']}.", "",
              "### The store", "",
              f"{b['chunks']:,} chunks loaded in {_f(b['seconds'], ' s')} (vectors from the embedding cache). Database "
-             f"{_f(b['db_mb'], ' MB')}, vector index file {_f(b['index_mb'], ' MB')}. Loading the models (embedder, "
-             f"reranker, the reranker's cost model fitted on this machine) took {_f(r['startup']['models_seconds'], ' s')}; "
-             f"a service process went from start to ready (models loaded and warm, store open, index recovered) in "
-             f"{_f(r['startup']['process_start_to_ready_seconds'], ' s')}.", "",
+             f"{_f(b['db_mb'], ' MB')}, vector index file {_f(b['index_mb'], ' MB')}. Loading and warming the "
+             f"embedder and reranker took {_f(r['startup']['models_seconds'], ' s')}; a service process went from "
+             f"start to ready (models loaded and warm, store open and its indexes loaded, then the reranker's cost "
+             f"model fitted alone) in {_f(r['startup']['process_start_to_ready_seconds'], ' s')}.", "",
              "### The read path, stage by stage", "",
              "In-process, one query at a time, LongMemEval's 500 questions, after 10 warm-up queries. Milliseconds.", "",
              "| Stage | No reranker, p50 / p95 | Reranker within 250 ms, p50 / p95 | Reranker, no budget, p50 / p95 |",
@@ -91,6 +91,17 @@ def _section(r: dict) -> list[str]:
     lines += ["", f"Within the budget the reranker read {within['mean_reranked']} candidates a query on average "
                   f"(of 10 planned, in batches of 5); degraded answers: {deg}. Without a budget it always reads 10."
                   + fitted, ""]
+    kw = r.get("keyword")
+    if kw:
+        lines += ["### Keyword search: SQLite, or the in-memory copy", "",
+                  f"BM25 and the owner check for {kw['queries']} questions over the same store, postings read from "
+                  "SQLite per query (Phase 5) or from the copy kept in memory (Phase 7). Milliseconds.", "",
+                  "| Postings read from | Opening the store | p50 | p95 | p99 |", "| --- | --- | --- | --- | --- |"]
+        for name, label in (("sqlite", "SQLite"), ("memory", "memory")):
+            lat = kw[name]["latency_ms"]
+            lines.append(f"| {label} | {_f(kw[name]['open_seconds'], ' s')} | {_f(lat['p50'])} | {_f(lat['p95'])} | "
+                         f"{_f(lat['p99'])} |")
+        lines += ["", f"Scores and ids identical for every question: {kw['identical']}.", ""]
     lines += ["### Under load", "",
               "`memret.serve` in a process of its own on 127.0.0.1, the clients in another; closed loop: each client "
               "sends its next search when the last answer arrives (or, after a 503, when Retry-After says), for 20 "
@@ -107,6 +118,8 @@ def _section(r: dict) -> list[str]:
                          f"{lv.get('refused_why', {}).get('overloaded', 0)} / {lv.get('refused_why', {}).get('timeout', 0)} | "
                          f"{_f(ref.get('p95'), ' ms') if ref else '–'} | {lv['degraded']} |")
         lines.append("")
+    lines += ["On the full pipeline, a degraded answer is almost always the reranker reading fewer than its 10 "
+              "candidates (`partially_reranked` or `not_reranked`), because the budget had no room for more.", ""]
     bounded = r["http"]["search_full"]["levels"][-1]
     unbounded = r["http"]["search_full_unbounded_queue"]["levels"][-1]
     lines += ["### What the bound on the queue buys", "",
@@ -117,6 +130,16 @@ def _section(r: dict) -> list[str]:
         lat = lv["latency_ms"]
         lines.append(f"| {name} | {_f(lv['throughput_per_s'])} | {_f(lat.get('p50'))} | {_f(lat.get('p95'))} | "
                      f"{_f(lat.get('p99'))} | {lv['refused']} |")
+    inside_b = min(bounded["concurrency"], 4 + 32)
+    lines += ["", f"Both serve what the machine can, about {_f(bounded['throughput_per_s'])} a second. What differs is "
+                  f"how long a request waits, and Little's law predicts it: time inside = requests inside / throughput. "
+                  f"Bounded, at most {inside_b} are inside: {inside_b} / {_f(bounded['throughput_per_s'])} = "
+                  f"{_f(inside_b / bounded['throughput_per_s'], ' s')}, against a measured median of "
+                  f"{_f(bounded['latency_ms']['p50'] / 1000, ' s')}. Unbounded, all {unbounded['concurrency']} are: "
+                  f"{unbounded['concurrency']} / {_f(unbounded['throughput_per_s'])} = "
+                  f"{_f(unbounded['concurrency'] / unbounded['throughput_per_s'], ' s')}, against "
+                  f"{_f(unbounded['latency_ms']['p50'] / 1000, ' s')}. Without the bound, every extra client adds to "
+                  "everyone's wait; with it, the extra clients are told at once to come back."]
     w, bk = r["writes"], r["backup"]
     lines += ["", "### Writes", "", "Each alone, through the service, 15 to 30 of each. Milliseconds.", "",
               "| Operation | p50 | p95 |", "| --- | --- | --- |",

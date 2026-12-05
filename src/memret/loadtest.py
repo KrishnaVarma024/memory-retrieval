@@ -160,6 +160,38 @@ def build_store(home: Path, turns: list[CorpusTurn], vectors: np.ndarray, owner:
             "index_mb": round((home / "memory.index").stat().st_size / 2**20, 1)}
 
 
+def bench_keyword(home: Path, queries: list[str], owner: str = "load", n: int = 200) -> dict:
+    """Keyword search two ways on the same store: postings read from SQLite per query (Phase 5) and from the
+    in-memory copy (postings.py). The same BM25 and owner check; the scores must be identical."""
+    from .embed import BGE_SMALL
+    from .store import Store
+    from .text import DEFAULT
+    out, results = {}, {}
+    for name, in_memory in (("sqlite", False), ("memory", True)):
+        t = time.perf_counter()
+        store = Store(home / "memory.sqlite", BGE_SMALL, postings_in_memory=in_memory)
+        opened = time.perf_counter() - t
+        try:
+            owner_id = store.owner_id(owner)
+            times, got = [], []
+            for q in queries[:n]:
+                t = time.perf_counter()
+                ids, scores = store.bm25_arrays(DEFAULT(q), 0.9, 0.4)
+                mine = store.live_mask(ids, owner_id)
+                times.append((time.perf_counter() - t) * 1000)
+                got.append((ids[mine], scores[mine]))
+        finally:
+            store.close()
+        results[name] = got
+        out[name] = {"open_seconds": round(opened, 2), "latency_ms": pct(times)}
+    out["identical"] = all(np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+                           for a, b in zip(results["sqlite"], results["memory"]))
+    out["queries"] = min(n, len(queries))
+    print(f"  keyword: sqlite p95 {out['sqlite']['latency_ms']['p95']} ms, memory p95 "
+          f"{out['memory']['latency_ms']['p95']} ms, identical {out['identical']}", flush=True)
+    return out
+
+
 def bench_pipeline(home: Path, models, queries: list[str], owner: str = "load", warmup: int = 10) -> dict:
     """The read path in this process, one query at a time: each stage's latency, in three modes."""
     from . import pipeline
@@ -357,6 +389,8 @@ def run(n: int, out_dir: Path, *, seconds: float, levels, max_queries: int | Non
         models = LocalModels()
         models.load()
         result["startup"] = {"models_seconds": round(time.perf_counter() - t, 1)}
+        print("keyword search, SQLite and in memory ...", flush=True)
+        result["keyword"] = bench_keyword(home, questions)
         print("in-process read path ...", flush=True)
         result["pipeline"] = bench_pipeline(home, models, questions)
         print("HTTP under load ...", flush=True)
