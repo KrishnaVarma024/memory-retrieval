@@ -80,6 +80,44 @@ class Hit:
     score: float  # the fused score
 
 
+@dataclass(frozen=True)
+class Pending:
+    """A document chunked, with the vectors the store already had; `todo` still needs embedding (Engine.plan)."""
+    owner_id: int
+    source: str
+    external_id: str
+    text: str
+    spans: tuple[tuple[int, int], ...]
+    texts: tuple[str, ...]
+    known: dict[str, np.ndarray]
+    todo: tuple[str, ...]
+
+    def finish(self, fresh: np.ndarray | None) -> NewDocument:
+        """The document to store, given the vectors of `todo` in order."""
+        known = dict(self.known)
+        if self.todo:
+            if fresh is None or len(fresh) != len(self.todo):
+                raise ValueError(f"need {len(self.todo)} vectors, got {0 if fresh is None else len(fresh)}")
+            known.update(zip(self.todo, np.asarray(fresh, dtype=np.float32)))
+        vectors = np.vstack([known[t] for t in self.texts]).astype(np.float32)
+        return NewDocument(self.owner_id, self.source, self.external_id, self.text, list(self.spans), vectors)
+
+
+@dataclass(frozen=True)
+class KeywordHits:
+    """BM25 over the postings: every matching chunk's score (ids ascending), and the best `depth` of them."""
+    ids: np.ndarray
+    scores: np.ndarray
+    top: np.ndarray
+
+
+@dataclass(frozen=True)
+class VectorHits:
+    """Cosine over the vector index: the best `depth` live chunks, and every indexed row's score."""
+    top: np.ndarray
+    all_scores: np.ndarray
+
+
 class Engine:
     def __init__(self, store: Store, index: VectorIndex, index_path: Path, embed: Embed,
                  recovery: Recovery, *, k1: float = 0.9, b: float = 0.4, analyzer: Analyzer = DEFAULT,
@@ -114,17 +152,22 @@ class Engine:
 
     # ----- writes ---------------------------------------------------------------------------------
 
-    def prepare(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> NewDocument:
-        """Chunk and embed, outside any transaction. Vectors already in SQLite are reused, not recomputed."""
+    def plan(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> Pending:
+        """The part of prepare() that reads the store: chunk boundaries, and the vectors SQLite already has.
+
+        A service runs this on the thread that owns the store, embeds `pending.todo`
+        elsewhere, then calls pending.finish(vectors): model inference never holds up the store.
+        """
         spans = chunker(text)
         texts = [text[a:b] for a, b in spans]
         known = self.store.cached_vectors(texts)
-        todo = sorted({t for t in texts if t not in known})
-        if todo:
-            fresh = np.asarray(self.embed(todo), dtype=np.float32)
-            known.update(zip(todo, fresh))
-        vectors = np.vstack([known[t] for t in texts]).astype(np.float32)
-        return NewDocument(owner_id, source, external_id, text, spans, vectors)
+        return Pending(owner_id, source, external_id, text, tuple(spans), tuple(texts), known,
+                       tuple(sorted({t for t in texts if t not in known})))
+
+    def prepare(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> NewDocument:
+        """Chunk and embed, outside any transaction. Vectors already in SQLite are reused, not recomputed."""
+        pending = self.plan(owner_id, source, external_id, text, chunker)
+        return pending.finish(np.asarray(self.embed(list(pending.todo)), dtype=np.float32) if pending.todo else None)
 
     def put(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> PutResult:
         return self.store.put_document(self.prepare(owner_id, source, external_id, text, chunker))
@@ -185,13 +228,8 @@ class Engine:
 
     # ----- search ---------------------------------------------------------------------------------
 
-    def candidates(self, query_text: str, query_vector: np.ndarray, depth: int,
-                   owner_id: int | None = None, allowed: np.ndarray | None = None) -> CandidateSet:
-        """Phase 3's candidate set, built from the store: docs are chunk ids, ascending.
-
-        allowed (sorted chunk ids): rank only these, as both retrievers' own
-        filter, not after the fact, so each still returns its `depth` best.
-        """
+    def keyword_candidates(self, query_text: str, depth: int, owner_id: int | None = None,
+                           allowed: np.ndarray | None = None) -> KeywordHits:
         b_ids, b_scores = self.store.bm25_arrays(self.analyzer(query_text), self.k1, self.b)
         if owner_id is not None and len(b_ids):
             mine = np.isin(b_ids, np.fromiter(self.store.live(b_ids.tolist(), owner_id), dtype=np.int64))
@@ -200,21 +238,34 @@ class Engine:
             keep = np.isin(b_ids, allowed)
             b_ids, b_scores = b_ids[keep], b_scores[keep]
         b_top = b_ids[top_depth(b_scores, depth, positive_only=True)] if len(b_ids) else b_ids
-        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id, allowed)
+        return KeywordHits(b_ids, b_scores, b_top)
 
+    def vector_candidates(self, query_vector: np.ndarray, depth: int, owner_id: int | None = None,
+                          allowed: np.ndarray | None = None) -> VectorHits:
+        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id, allowed)
+        return VectorHits(d_top, all_dense)
+
+    def combine(self, keyword: KeywordHits | None, vector: VectorHits | None, query_vector: np.ndarray | None,
+                depth: int) -> CandidateSet:
+        """Phase 3's candidate set from the two retrievers' results. Either may be missing (a degraded search):
+        its ranks are then all inf, and its scores 0 for BM25 and NaN for cosine, which nothing fuses with."""
+        empty = np.empty(0, dtype=np.int64)
+        b_ids, b_scores, b_top = (keyword.ids, keyword.scores, keyword.top) if keyword else (empty, np.empty(0), empty)
+        d_top = vector.top if vector else empty
         docs = np.union1d(b_top, d_top).astype(np.int64)
         ranks = np.full((2, len(docs)), np.inf)
         for r, ranked in enumerate((b_top, d_top)):
             ranks[r, np.searchsorted(docs, ranked)] = np.arange(1, len(ranked) + 1)
-        dense = np.empty(len(docs), dtype=np.float32)
-        pos = np.searchsorted(self.index.ids, docs)
-        found = (pos < len(self.index.ids)) & (self.index.ids[np.minimum(pos, len(self.index.ids) - 1)] == docs) \
-            if len(self.index.ids) else np.zeros(len(docs), dtype=bool)
-        dense[found] = all_dense[pos[found]]
-        if not found.all():  # newer than the vector index: score it from the vector stored in SQLite
-            ids, vecs = self.store.vectors(docs[~found].tolist())
-            fresh = dict(zip(ids.tolist(), (np.asarray(query_vector, dtype=np.float32) @ vecs.T).tolist()))
-            dense[~found] = [fresh.get(int(c), -1.0) for c in docs[~found]]
+        dense = np.full(len(docs), np.nan, dtype=np.float32)
+        if vector is not None:
+            pos = np.searchsorted(self.index.ids, docs)
+            found = (pos < len(self.index.ids)) & (self.index.ids[np.minimum(pos, len(self.index.ids) - 1)] == docs) \
+                if len(self.index.ids) else np.zeros(len(docs), dtype=bool)
+            dense[found] = vector.all_scores[pos[found]]
+            if not found.all():  # newer than the vector index: score it from the vector stored in SQLite
+                ids, vecs = self.store.vectors(docs[~found].tolist())
+                fresh = dict(zip(ids.tolist(), (np.asarray(query_vector, dtype=np.float32) @ vecs.T).tolist()))
+                dense[~found] = [fresh.get(int(c), -1.0) for c in docs[~found]]
         at = np.searchsorted(b_ids, docs)
         hit = (at < len(b_ids)) & (b_ids[np.minimum(at, max(len(b_ids) - 1, 0))] == docs) if len(b_ids) \
             else np.zeros(len(docs), dtype=bool)
@@ -222,6 +273,16 @@ class Engine:
         bm[hit] = b_scores[at[hit]]
         scores = np.vstack([bm, dense.astype(np.float64)])
         return CandidateSet(docs, scores, ranks, depth)
+
+    def candidates(self, query_text: str, query_vector: np.ndarray, depth: int,
+                   owner_id: int | None = None, allowed: np.ndarray | None = None) -> CandidateSet:
+        """Phase 3's candidate set, built from the store: docs are chunk ids, ascending.
+
+        allowed (sorted chunk ids): rank only these, as both retrievers' own
+        filter, not after the fact, so each still returns its `depth` best.
+        """
+        return self.combine(self.keyword_candidates(query_text, depth, owner_id, allowed),
+                            self.vector_candidates(query_vector, depth, owner_id, allowed), query_vector, depth)
 
     def search(self, query_text: str, query_vector: np.ndarray, config: FusionConfig, k: int = 10,
                owner_id: int | None = None, allowed: np.ndarray | None = None) -> list[Hit]:
