@@ -91,6 +91,7 @@ class Pending:
     texts: tuple[str, ...]
     known: dict[str, np.ndarray]
     todo: tuple[str, ...]
+    fingerprint: str | None = None  # the active model when planned: the store refuses the document if it changed
 
     def finish(self, fresh: np.ndarray | None) -> NewDocument:
         """The document to store, given the vectors of `todo` in order."""
@@ -100,7 +101,8 @@ class Pending:
                 raise ValueError(f"need {len(self.todo)} vectors, got {0 if fresh is None else len(fresh)}")
             known.update(zip(self.todo, np.asarray(fresh, dtype=np.float32)))
         vectors = np.vstack([known[t] for t in self.texts]).astype(np.float32)
-        return NewDocument(self.owner_id, self.source, self.external_id, self.text, list(self.spans), vectors)
+        return NewDocument(self.owner_id, self.source, self.external_id, self.text, list(self.spans), vectors,
+                           self.fingerprint)
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,7 @@ class Engine:
         self.store, self.index, self.index_path, self.embed = store, index, Path(index_path), embed
         self.recovery, self.k1, self.b, self.analyzer = recovery, k1, b, analyzer
         self._lock_fd = lock_fd
+        self.prune_limit: int | None = None  # set while a migration's candidate index needs outbox rows kept
 
     @classmethod
     def open(cls, db_path: str | Path, index_path: str | Path, model: ModelSpec, embed: Embed, *,
@@ -162,7 +165,7 @@ class Engine:
         texts = [text[a:b] for a, b in spans]
         known = self.store.cached_vectors(texts)
         return Pending(owner_id, source, external_id, text, tuple(spans), tuple(texts), known,
-                       tuple(sorted({t for t in texts if t not in known})))
+                       tuple(sorted({t for t in texts if t not in known})), self.store.model.fingerprint)
 
     def prepare(self, owner_id: int, source: str, external_id: str, text: str, chunker: Chunker = whole) -> NewDocument:
         """Chunk and embed, outside any transaction. Vectors already in SQLite are reused, not recomputed."""
@@ -196,7 +199,20 @@ class Engine:
 
     def checkpoint(self) -> int:
         """Bring the vector index up to date, save it, prune the outbox. Returns how many outbox rows were applied."""
-        return checkpoint(self.store, self.index, self.index_path)
+        return checkpoint(self.store, self.index, self.index_path, prune_limit=self.prune_limit)
+
+    def switch_model(self, model: ModelSpec, embed: Embed, index: VectorIndex) -> ModelSpec:
+        """Make `model` the one searched, in one step: its candidate index (built from a snapshot of its
+        vectors) catches up on the outbox rows since, the store marks it active, and the index and embedder
+        are swapped. The previous model keeps its vectors. Returns it. The index file is saved by the next
+        checkpoint; a crash before then rebuilds it at open (its saved fingerprint is the old model's)."""
+        if index.fingerprint != model.fingerprint or index.dim != model.dim:
+            raise ValueError("the index wasn't built with this model")
+        model_id = next(m["id"] for m in self.store.embedding_models() if m["name"] == model.fingerprint)
+        catch_up(self.store, index, model_id=model_id)
+        previous = self.store.set_active(model)
+        self.index, self.embed = index, embed
+        return previous
 
     def refresh(self) -> int:
         """Apply pending outbox rows to the index in memory, without saving: search sees every chunk by vector.
@@ -241,12 +257,13 @@ class Engine:
         return KeywordHits(b_ids, b_scores, b_top)
 
     def vector_candidates(self, query_vector: np.ndarray, depth: int, owner_id: int | None = None,
-                          allowed: np.ndarray | None = None) -> VectorHits:
-        d_top, _, all_dense = dense_candidates(self.store, self.index, query_vector, depth, owner_id, allowed)
+                          allowed: np.ndarray | None = None, *, index: VectorIndex | None = None) -> VectorHits:
+        """index: search another index than the live one (a migration comparing a candidate model)."""
+        d_top, _, all_dense = dense_candidates(self.store, index or self.index, query_vector, depth, owner_id, allowed)
         return VectorHits(d_top, all_dense)
 
     def combine(self, keyword: KeywordHits | None, vector: VectorHits | None, query_vector: np.ndarray | None,
-                depth: int) -> CandidateSet:
+                depth: int, *, index: VectorIndex | None = None) -> CandidateSet:
         """Phase 3's candidate set from the two retrievers' results. Either may be missing (a degraded search):
         its ranks are then all inf, and its scores 0 for BM25 and NaN for cosine, which nothing fuses with."""
         empty = np.empty(0, dtype=np.int64)
@@ -257,13 +274,15 @@ class Engine:
         for r, ranked in enumerate((b_top, d_top)):
             ranks[r, np.searchsorted(docs, ranked)] = np.arange(1, len(ranked) + 1)
         dense = np.full(len(docs), np.nan, dtype=np.float32)
+        live = index or self.index
         if vector is not None:
-            pos = np.searchsorted(self.index.ids, docs)
-            found = (pos < len(self.index.ids)) & (self.index.ids[np.minimum(pos, len(self.index.ids) - 1)] == docs) \
-                if len(self.index.ids) else np.zeros(len(docs), dtype=bool)
+            pos = np.searchsorted(live.ids, docs)
+            found = (pos < len(live.ids)) & (live.ids[np.minimum(pos, len(live.ids) - 1)] == docs) \
+                if len(live.ids) else np.zeros(len(docs), dtype=bool)
             dense[found] = vector.all_scores[pos[found]]
             if not found.all():  # newer than the vector index: score it from the vector stored in SQLite
-                ids, vecs = self.store.vectors(docs[~found].tolist())
+                ids, vecs = self.store.vectors(docs[~found].tolist()) if index is None else (np.empty(0, np.int64),
+                                                                                             np.empty((0, live.dim)))
                 fresh = dict(zip(ids.tolist(), (np.asarray(query_vector, dtype=np.float32) @ vecs.T).tolist()))
                 dense[~found] = [fresh.get(int(c), -1.0) for c in docs[~found]]
         at = np.searchsorted(b_ids, docs)

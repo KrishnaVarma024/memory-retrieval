@@ -89,6 +89,22 @@ class SearchIn(BaseModel):
         return _time(v)
 
 
+class MigrationIn(BaseModel):
+    model: str = Field(min_length=1, max_length=256, description="the embedding model to move to")
+    batch: int = Field(64, ge=1, le=10_000, description="chunks embedded per step of the backfill")
+
+
+class JudgedQuery(BaseModel):
+    owner: str = Owner
+    query: str = Field(min_length=1, max_length=4000)
+    relevant: list[str] = Field(default_factory=list, description="external ids of the documents that answer it")
+
+
+class CompareIn(BaseModel):
+    queries: list[JudgedQuery] = Field(min_length=1, max_length=5000)
+    k: int = Field(10, ge=1, le=100)
+
+
 class RecallIn(BaseModel):
     owner: str = Owner
     query: str = Field(min_length=1, max_length=4000)
@@ -195,6 +211,12 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
     async def invalid(request: Request, err: Invalid):
         return _error(422, "invalid", str(err), rid(request))
 
+    from .migrate import NotReadyToSwitch
+
+    @app.exception_handler(NotReadyToSwitch)
+    async def not_ready_to_switch(request: Request, err: NotReadyToSwitch):
+        return _error(409, "migration_not_ready", str(err), rid(request))
+
     @app.exception_handler(Exception)
     async def internal(request: Request, err: Exception):
         logging.getLogger("memret.service").exception("unhandled error (%s)", rid(request))
@@ -272,6 +294,33 @@ def create_app(service: Service, *, mcp: bool = True) -> FastAPI:
         from datetime import datetime, timezone
         name = datetime.now(timezone.utc).strftime("memory-%Y%m%dT%H%M%SZ.sqlite")
         return await service.backup(service.settings.home / "backups" / name)
+
+    @app.post("/v1/admin/migration", status_code=202)
+    async def begin_migration(body: MigrationIn):
+        """Start moving to another embedding model. Search keeps using the current one until the switch."""
+        return await service.begin_migration(body.model, batch=body.batch)
+
+    @app.get("/v1/admin/migration")
+    async def migration_status():
+        return service._migration().status()
+
+    @app.post("/v1/admin/migration/compare")
+    async def migration_compare(body: CompareIn):
+        from .migrate import Query
+        queries = [Query(q.owner, q.query, tuple(q.relevant)) for q in body.queries]
+        return await service._migration().compare(queries, body.k)
+
+    @app.post("/v1/admin/migration/switch")
+    async def migration_switch():
+        return await service._migration().switch()
+
+    @app.post("/v1/admin/migration/rollback")
+    async def migration_rollback():
+        return await service.rollback_migration()
+
+    @app.post("/v1/admin/migration/finish")
+    async def migration_finish():
+        return await service._migration().finish()
 
     @app.delete("/v1/owners")
     async def forget_owner(request: Request, owner: str = Query(min_length=1), erase: bool = True):

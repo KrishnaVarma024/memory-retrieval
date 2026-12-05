@@ -266,6 +266,10 @@ class ModelMismatch(Exception):
     written since.) Open it with its active model, or migrate (migrate.py)."""
 
 
+class ModelChanged(Exception):
+    """A document was embedded with a model that is no longer the active one (a switch happened meanwhile)."""
+
+
 def content_hash(text: str) -> str:
     """Identity of a text: the same characters, in any Unicode normal form, hash the same."""
     return hashlib.sha256(unicodedata.normalize("NFC", text).encode("utf-8")).hexdigest()
@@ -331,6 +335,7 @@ class NewDocument:
     text: str
     spans: Sequence[tuple[int, int]]
     vectors: np.ndarray
+    fingerprint: str | None = None  # the model the vectors came from; checked against the active one if given
 
 
 class Store:
@@ -407,6 +412,99 @@ class Store:
         if active[2] != model.dim:
             raise ValueError(f"{model.fingerprint} is registered with dim {active[2]}, not {model.dim}")
         return active[0]
+
+    # ----- embedding models: what a migration needs (migrate.py) -----------------------------------
+
+    def embedding_models(self) -> list[dict]:
+        return [dict(zip(("id", "name", "revision", "dim", "status"), r)) for r in self.con.execute(
+            "SELECT id, name, revision, dim, status FROM embedding_models ORDER BY id")]
+
+    def register_model(self, model: ModelSpec) -> int:
+        """A model to backfill: written, not yet searched. Registering it again (or a retired one) is fine."""
+        with self._write("store.register_model"):
+            row = self.con.execute("SELECT id, dim, status FROM embedding_models WHERE name = ? AND revision = ?",
+                                   (model.fingerprint, model.revision)).fetchone()
+            if row is None:
+                return self.con.execute("INSERT INTO embedding_models(name, revision, dim, status) "
+                                        "VALUES (?, ?, ?, 'backfilling')",
+                                        (model.fingerprint, model.revision, model.dim)).lastrowid
+            if row[1] != model.dim:
+                raise ValueError(f"{model.fingerprint} is registered with dim {row[1]}, not {model.dim}")
+            if row[2] == "retired":
+                self.con.execute("UPDATE embedding_models SET status = 'backfilling' WHERE id = ?", (row[0],))
+            return row[0]
+
+    _MISSING = ("FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunk_embeddings e "
+                "WHERE e.chunk_id = c.id AND e.model_id = ?)")
+
+    def missing_embeddings(self, model_id: int, limit: int) -> list[tuple[int, str]]:
+        """(chunk id, text) of chunks that have no vector from this model yet, oldest first."""
+        return self.con.execute(f"SELECT c.id, c.text {self._MISSING} ORDER BY c.id LIMIT ?", (model_id, limit)).fetchall()
+
+    def count_missing(self, model_id: int) -> int:
+        return self.con.execute(f"SELECT count(*) {self._MISSING}", (model_id,)).fetchone()[0]
+
+    def add_embeddings(self, model: ModelSpec, model_id: int, items: Sequence[tuple[int, str, np.ndarray]]) -> int:
+        """Store another model's vectors for existing chunks, in one transaction. Chunks deleted since they
+        were read, or that got a vector meanwhile, are skipped. Returns how many were added."""
+        added = 0
+        with self._write("store.add_embeddings"):
+            for chunk_id, text, vector in items:
+                vector = np.asarray(vector, dtype=np.float32)
+                if vector.shape != (model.dim,):
+                    raise ValueError(f"need a {model.dim}-d vector, got {vector.shape}")
+                if self.con.execute("SELECT 1 FROM chunks WHERE id = ? AND text = ?", (chunk_id, text)).fetchone() is None:
+                    continue
+                if self.con.execute("SELECT 1 FROM chunk_embeddings WHERE chunk_id = ? AND model_id = ?",
+                                    (chunk_id, model_id)).fetchone() is not None:
+                    continue
+                key = cache_key(model.fingerprint, text)
+                self.con.execute("INSERT INTO embedding_cache(key, model_id, vector, ref_count) VALUES (?, ?, ?, 1) "
+                                 "ON CONFLICT(key) DO UPDATE SET ref_count = ref_count + 1",
+                                 (key, model_id, vector.tobytes()))
+                self.con.execute("INSERT INTO chunk_embeddings(chunk_id, model_id, cache_key) VALUES (?, ?, ?)",
+                                 (chunk_id, model_id, key))
+                added += 1
+        return added
+
+    def set_active(self, model: ModelSpec) -> ModelSpec:
+        """Make `model` (registered, every chunk embedded) the one search uses, in one transaction. The previous
+        active model goes back to 'backfilling': its vectors are kept, so switching back needs only the
+        chunks written since. Returns the previous model's spec as this store knew it."""
+        with self._write("store.set_active"):
+            row = self.con.execute("SELECT id FROM embedding_models WHERE name = ? AND revision = ?",
+                                   (model.fingerprint, model.revision)).fetchone()
+            if row is None:
+                raise ValueError(f"{model.fingerprint} isn't registered")
+            missing = self.count_missing(row[0])
+            if missing:
+                raise ValueError(f"{missing} chunks have no {model.fingerprint} vector yet")
+            self.con.execute("UPDATE embedding_models SET status = 'backfilling' WHERE status = 'active'")
+            self.con.execute("UPDATE embedding_models SET status = 'active' WHERE id = ?", (row[0],))
+        previous, self.model, self.model_id = self.model, model, row[0]
+        return previous
+
+    def retire_model(self, model_id: int, batch: int = 2000) -> int:
+        """Delete a non-active model's vectors, `batch` chunks per transaction, then mark it retired.
+        Shared cache rows lose one reference each and go when the last one does. Returns vectors deleted."""
+        if model_id == self.model_id:
+            raise ValueError("the active model can't be retired")
+        deleted = 0
+        while True:
+            with self._write("store.retire_model"):
+                rows = self.con.execute("SELECT chunk_id, cache_key FROM chunk_embeddings WHERE model_id = ? LIMIT ?",
+                                        (model_id, batch)).fetchall()
+                for chunk_id, key in rows:
+                    self.con.execute("DELETE FROM chunk_embeddings WHERE chunk_id = ? AND model_id = ?",
+                                     (chunk_id, model_id))
+                    left = self.con.execute("UPDATE embedding_cache SET ref_count = ref_count - 1 WHERE key = ? "
+                                            "AND ref_count > 1 RETURNING ref_count", (key,)).fetchone()
+                    if left is None:
+                        self.con.execute("DELETE FROM embedding_cache WHERE key = ?", (key,))
+                if not rows:
+                    self.con.execute("UPDATE embedding_models SET status = 'retired' WHERE id = ?", (model_id,))
+                    return deleted
+            deleted += len(rows)
 
     # ----- transactions ---------------------------------------------------------------------------
 
@@ -511,6 +609,8 @@ class Store:
             raise ValueError(f"unknown source {doc.source!r}; choose from {SOURCES}")
         if not doc.spans:
             raise ValueError("a document needs at least one chunk")
+        if doc.fingerprint is not None and doc.fingerprint != self.model.fingerprint:
+            raise ModelChanged(f"embedded with {doc.fingerprint}, but the active model is now {self.model.fingerprint}")
         if np.shape(doc.vectors) != (len(doc.spans), self.model.dim):
             raise ValueError(f"need one {self.model.dim}-d vector per chunk, got {np.shape(doc.vectors)}")
         for a, b in doc.spans:
@@ -743,18 +843,20 @@ class Store:
                 out[row[0]] = StoredChunk(*row)
         return out
 
-    def vectors(self, chunk_ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-        """(ids, vectors) for those of these chunks that still exist, in id order."""
+    def vectors(self, chunk_ids: Sequence[int], model_id: int | None = None, dim: int | None = None
+                ) -> tuple[np.ndarray, np.ndarray]:
+        """(ids, vectors) for those of these chunks that still exist, in id order. Another model's: model_id."""
+        model_id, dim = (self.model_id, self.model.dim) if model_id is None else (model_id, dim)
         found: dict[int, np.ndarray] = {}
         ids = list(chunk_ids)
         for start in range(0, len(ids), 500):
             part = ids[start:start + 500]
             for chunk_id, blob in self.con.execute(
                     "SELECT ce.chunk_id, ec.vector FROM chunk_embeddings ce JOIN embedding_cache ec ON ec.key = ce.cache_key "
-                    f"WHERE ce.model_id = ? AND ce.chunk_id IN ({','.join('?' * len(part))})", [self.model_id, *part]):
+                    f"WHERE ce.model_id = ? AND ce.chunk_id IN ({','.join('?' * len(part))})", [model_id, *part]):
                 found[chunk_id] = np.frombuffer(blob, dtype=np.float32)
         order = sorted(found)
-        mat = np.vstack([found[i] for i in order]) if order else np.empty((0, self.model.dim), dtype=np.float32)
+        mat = np.vstack([found[i] for i in order]) if order else np.empty((0, dim), dtype=np.float32)
         return np.array(order, dtype=np.int64), mat
 
     def snapshot_vectors(self) -> tuple[np.ndarray, np.ndarray, int, str]:

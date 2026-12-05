@@ -53,7 +53,7 @@ from .extract import ExtractionFailed, ExtractionStopped, Extractor, Turn, iso_t
 from .hybrid import SHIPPED as SHIPPED_FUSION, FusionConfig
 from .memory import Memory, utc_now
 from .rerank import RerankConfig
-from .store import CheckpointBlocked, SOURCES
+from .store import CheckpointBlocked, ModelChanged, SOURCES
 
 log = logging.getLogger("memret.service")
 
@@ -144,8 +144,11 @@ class Admission:
 
 class Service:
     def __init__(self, settings: Settings, models: Models, *, extractor: Extractor | None = None,
-                 clock=utc_now):
+                 clock=utc_now, model_factory=None):
+        """model_factory(name) -> Models: what a migration loads (an embedding model; the reranker stays)."""
         self.settings, self.models, self.extractor, self.clock = settings, models, extractor, clock
+        self.model_factory = model_factory
+        self.migration = None  # migrate.Migration while one is in progress or awaiting finish
         self.state = "stopped"
         self.engine: Engine | None = None
         self.memory: Memory | None = None
@@ -180,6 +183,8 @@ class Service:
 
     async def stop(self) -> None:
         self.state = "stopping"
+        if self.migration is not None and self.migration.task is not None:
+            self._tasks.append(self.migration.task)
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -263,19 +268,32 @@ class Service:
             raise Invalid(f"source must be 'file' or 'corpus' here, not {source!r}: chat turns go through remember")
         trace = trace or Trace()
         async with self._request("ingest", trace) as deadline:
-            t = time.perf_counter()
-            pending = await self._store(lambda: self.engine.plan(self.engine.store.owner(owner), source, external_id,
-                                                                 text, self._chunker), deadline=deadline)
-            trace.timings_ms["plan_ms"] = _ms(t)
-            doc = await self._finish(pending, trace, deadline)
-            t = time.perf_counter()
-            put = await self._store(self.engine.store.put_document, doc, deadline=deadline)
-            trace.timings_ms["commit_ms"] = _ms(t)
+            for attempt in range(3):  # a model switch between planning and committing: plan again
+                t = time.perf_counter()
+                pending = await self._store(lambda: self.engine.plan(self.engine.store.owner(owner), source,
+                                                                     external_id, text, self._chunker), deadline=deadline)
+                trace.timings_ms["plan_ms"] = _ms(t)
+                doc = await self._finish(pending, trace, deadline)
+                if doc is None:
+                    continue
+                t = time.perf_counter()
+                try:
+                    put = await self._store(self.engine.store.put_document, doc, deadline=deadline)
+                except ModelChanged:
+                    continue
+                trace.timings_ms["commit_ms"] = _ms(t)
+                break
+            else:
+                raise TimedOut("the embedding model kept changing during this write; retry it")
         return {"document_id": put.document_id, "status": put.status, "chunks": len(put.chunk_ids)}
 
     async def _finish(self, pending, trace: Trace, deadline: float):
+        """Embed what the plan still needs, with the model the plan was made under; None if that changed."""
+        models = self.models
+        if pending.fingerprint != models.spec.fingerprint:
+            return None
         t = time.perf_counter()
-        vectors = await self._call(self._models, self.models.embed, list(pending.todo), deadline=deadline) \
+        vectors = await self._call(self._models, models.embed, list(pending.todo), deadline=deadline) \
             if pending.todo else None
         trace.timings_ms["embed_ms"] = _ms(t)
         return pending.finish(vectors)
@@ -295,15 +313,24 @@ class Service:
                 if row is not None:  # remember() answers this without embedding anything
                     return owner_id, None
                 return owner_id, self.engine.plan(owner_id, "chat", f"{session_id}#{position}", text, self.memory.chunker)
-            owner_id, pending = await self._store(plan, deadline=deadline)
-            trace.timings_ms["plan_ms"] = _ms(t)
-            doc = await self._finish(pending, trace, deadline) if pending is not None else None
-            t = time.perf_counter()
-            try:
-                result = await self._store(self.memory.remember, owner_id, turn, doc=doc, deadline=deadline)
-            except ValueError as err:
-                raise Conflict(str(err)) from err
-            trace.timings_ms["commit_ms"] = _ms(t)
+            for attempt in range(3):  # a model switch between planning and committing: plan again
+                t = time.perf_counter()
+                owner_id, pending = await self._store(plan, deadline=deadline)
+                trace.timings_ms["plan_ms"] = _ms(t)
+                doc = await self._finish(pending, trace, deadline) if pending is not None else None
+                if pending is not None and doc is None:
+                    continue
+                t = time.perf_counter()
+                try:
+                    result = await self._store(self.memory.remember, owner_id, turn, doc=doc, deadline=deadline)
+                except ModelChanged:
+                    continue
+                except ValueError as err:
+                    raise Conflict(str(err)) from err
+                trace.timings_ms["commit_ms"] = _ms(t)
+                break
+            else:
+                raise TimedOut("the embedding model kept changing during this write; retry it")
         extraction = "skipped" if not result.queued else ("pending" if self.extractor is not None else "off")
         return {"turn_id": result.document_id, "status": result.status, "extraction": extraction}
 
@@ -362,18 +389,19 @@ class Service:
         timings = trace.timings_ms
         t0 = time.perf_counter()
         budget = self.settings.search_budget_ms if budget_ms is None else budget_ms
-        use_rerank = rerank and self.models.encoder is not None and self.settings.rerank is not None
+        models = self.models
+        use_rerank = rerank and models.encoder is not None and self.settings.rerank is not None
         async with self._request("search", trace) as deadline:
-            vector = await self._call(self._models, pipeline.embed_query, self.models.embed_query, query, timings,
+            vector = await self._call(self._models, pipeline.embed_query, models.embed_query, query, timings,
                                       deadline=deadline)
             n = max(k, self.settings.rerank.candidates if use_rerank else 0)
             retrieved = await self._store(self._retrieve, owner, query, vector, n, sources, since, until, timings,
-                                          deadline=deadline)
+                                          models.spec.fingerprint, deadline=deadline)
             planned = min(self.settings.rerank.candidates, len(retrieved.order)) if use_rerank and retrieved else 0
             scores = np.empty(0, dtype=np.float32)
             if planned:
-                scores = await self._call(self._models, self._rerank, query, retrieved, t0 + budget / 1000, timings,
-                                          deadline=deadline)
+                scores = await self._call(self._models, self._rerank, models.encoder, models.cost, query, retrieved,
+                                          t0 + budget / 1000, timings, deadline=deadline)
         if retrieved is None:
             timings["total_ms"] = _ms(t0)
             return {"results": [], "degraded": [], "reranked": 0, "planned": 0, "timings_ms": timings}
@@ -386,11 +414,21 @@ class Service:
         return {"results": [_result(r, retrieved.turns.get(r.chunk.document_id)) for r in results],
                 "degraded": degraded, "reranked": len(scores), "planned": planned, "timings_ms": timings}
 
-    def _rerank(self, query, retrieved, deadline, timings):  # models thread
-        return pipeline.rerank_scores(self.models.encoder, query, retrieved, self.settings.rerank,
-                                      cost=self.models.cost, deadline=deadline, timings=timings)
+    def _rerank(self, encoder, cost, query, retrieved, deadline, timings):  # models thread
+        return pipeline.rerank_scores(encoder, query, retrieved, self.settings.rerank, cost=cost, deadline=deadline,
+                                      timings=timings)
 
-    def _retrieve(self, owner: str, query: str, vector, n: int, sources, since, until, timings):  # engine thread
+    def _matching(self, vector, fingerprint: str):  # engine thread
+        """The query vector, unless the model switched since it was embedded: then None (keyword only),
+        never a comparison of one model's query with another model's index."""
+        if vector is not None and fingerprint != self.engine.index.fingerprint:
+            self.counts["model_switched_mid_search"] += 1
+            return None
+        return vector
+
+    def _retrieve(self, owner: str, query: str, vector, n: int, sources, since, until, timings,
+                  fingerprint: str):  # engine thread
+        vector = self._matching(vector, fingerprint)
         owner_id = self.engine.store.owner_id(owner)
         if owner_id is None:
             return None
@@ -435,11 +473,14 @@ class Service:
         trace = trace or Trace()
         timings = trace.timings_ms
         t0 = time.perf_counter()
+        models = self.models
         async with self._request("recall", trace) as deadline:
-            vector = await self._call(self._models, pipeline.embed_query, self.models.embed_query, query, timings,
+            vector = await self._call(self._models, pipeline.embed_query, models.embed_query, query, timings,
                                       deadline=deadline)
 
             def run():
+                nonlocal vector
+                vector = self._matching(vector, models.spec.fingerprint)
                 owner_id = self.engine.store.owner_id(owner)
                 if owner_id is None:
                     return None, {}
@@ -504,7 +545,49 @@ class Service:
                 out["extraction_stopped"] = self._extraction_stopped
             if self._erase_pending:
                 out["erase_pending"] = True
+            if self.migration is not None:
+                out["migration"] = self.migration.status()
         return out
+
+    # ----- changing the embedding model (migrate.py) ------------------------------------------------
+
+    async def begin_migration(self, name: str, *, batch: int = 64) -> dict:
+        """Start backfilling vectors of the model called `name`; search keeps using the active one."""
+        from .migrate import Migration
+        if self.state != "ready":
+            raise NotReady(f"the service is {self.state}")
+        if self.model_factory is None:
+            raise Invalid("this service has no model factory, so it can't load another model")
+        if self.migration is not None and self.migration.state not in ("finished", "failed", "cancelled"):
+            raise Conflict(f"a migration is already {self.migration.state}")
+        target = self.model_factory(name)
+        if target.spec.fingerprint == self.models.spec.fingerprint:
+            raise Conflict(f"{name} is already the active model")
+        self.migration = Migration(self, target, batch=batch)
+        self.migration.task = asyncio.create_task(self.migration.run(), name="migration")
+        return self.migration.status()
+
+    def _migration(self):
+        from .migrate import NotReadyToSwitch
+        if self.migration is None:
+            raise NotReadyToSwitch("no migration")
+        return self.migration
+
+    async def rollback_migration(self) -> dict:
+        """Back to the model that was active before the switch: its vectors were kept, so only the chunks
+        written since need embedding. Then switches, as a migration of its own."""
+        from .migrate import Migration, NotReadyToSwitch
+        done = self._migration()
+        if done.state != "switched":
+            raise NotReadyToSwitch(f"nothing to roll back: the migration is {done.state}")
+        back = Migration(self, done.source)
+        back.target.load = lambda: None  # still loaded: it was serving a moment ago
+        self.migration = back
+        back.task = asyncio.create_task(back.run(), name="migration")
+        await back.task
+        if back.state != "ready":
+            raise NotReadyToSwitch(f"rolling back failed: {back.error}")
+        return dict(await back.switch(), rolled_back_from=done.target.spec.fingerprint)
 
     # ----- background ------------------------------------------------------------------------------
 

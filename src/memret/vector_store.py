@@ -247,7 +247,7 @@ def rebuild(store: Store) -> VectorIndex:
     return VectorIndex(store.model.dim, store.model.fingerprint, ids, vectors, applied=last, nonce=nonce)
 
 
-def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
+def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000, model_id: int | None = None) -> int:
     """Apply every outbox row after index.applied, in order. Returns how many rows were applied.
 
     Consecutive 'index' rows are applied together: their vectors are read in one go and added
@@ -256,7 +256,11 @@ def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
     and removed in the same stretch simply has no vector left to add.
 
     Raises OutboxGap if a row the index needs is missing, before applying anything of that batch.
+    model_id: catch up an index of another model than the active one (a migration's candidate).
     """
+    def vectors(ids):
+        return store.vectors(ids) if model_id is None else store.vectors(ids, model_id, index.dim)
+
     if index.applied < store.pruned_through():
         # The rows after `applied` were pruned. Without this check, when *every* later row is gone, the
         # loop below finds nothing to read and reports success: the index would silently miss chunks.
@@ -276,17 +280,17 @@ def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
                 pending.extend(row.chunks)
                 continue
             if pending:
-                index.add(*store.vectors(pending))  # chunks deleted since have no vector: nothing to add
+                index.add(*vectors(pending))  # chunks deleted since have no vector: nothing to add
                 pending = []
             index.remove(np.asarray(row.chunks, dtype=np.int64))
         if pending:
-            index.add(*store.vectors(pending))
+            index.add(*vectors(pending))
         index.applied, index.nonce = rows[-1].id, rows[-1].nonce
         crashpoints.hit("worker.applied")
         total += len(rows)
 
 
-def checkpoint(store: Store, index: VectorIndex, path: Path) -> int:
+def checkpoint(store: Store, index: VectorIndex, path: Path, *, prune_limit: int | None = None) -> int:
     """What the background worker does: catch up, save the file, then prune what the file includes.
 
     Saves whenever the file is behind memory, not only when this call applied
@@ -297,8 +301,8 @@ def checkpoint(store: Store, index: VectorIndex, path: Path) -> int:
     if index.saved != index.applied:
         index.save(path)
         crashpoints.hit("worker.saved")
-    if index.saved is not None:
-        store.prune_outbox(index.saved)
+    if index.saved is not None:  # prune_limit: rows a migration's candidate index still needs are kept
+        store.prune_outbox(index.saved if prune_limit is None else min(index.saved, prune_limit))
     return applied
 
 
