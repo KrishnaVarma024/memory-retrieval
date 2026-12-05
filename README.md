@@ -9,7 +9,7 @@ produced by a command in this repository. The first layers reproduce published b
 reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
 below it or its own test suite before anything is built on top.
 
-**Status:** all seven phases built. Phase 7 put the engine behind HTTP and MCP; its latency gate is judged on the MacBook run (see BENCH.md).
+**Status:** all seven phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md).
 
 ## Results at a glance
 
@@ -22,7 +22,7 @@ below it or its own test suite before anything is built on top.
 | Crash-safe store | A writer killed 1,000 times at random and 120 times at twelve named points: 0 documents lost or resurrected. Rankings equal Phase 3's, score for score, on 1,271 queries | [phase 5](reports/phase5/crash.md) |
 | Bitemporal memory | 58 of 58 checks of what is true now, what was true then and what was believed then; switching off any timeline rule fails a scenario. With claude-haiku-5-5 extracting the facts: 57 of 58 | [phase 6](reports/phase6/temporal.md), [extraction](reports/phase6/extraction.md) |
 | Past-chat search, LongMemEval_S | A right session in the top 5 for 95.3% of 470 questions with BM25 over turns; on a 60-question sample, hybrid finds a right turn for 10 more questions than BM25 and none fewer (p = 0.002) | [phase 6](reports/phase6/longmemeval-bm25-all.md) |
-| Service at 100,000 chunks | HTTP and MCP over one process. On 2 CPUs: full search p95 186 ms (target 250 ms, met with the reranker budget-limited), without the reranker 58.3 ms (target 50 ms, missed); under 64 clients a bounded queue holds the median at 2.0 s where an unbounded one gives 3.4 s | [BENCH.md](BENCH.md) |
+| Service at 100,000 chunks | HTTP and MCP over one process. On the MacBook (Apple M2): full search p95 160 ms with all 10 candidates reranked (target 250 ms), without the reranker 22.8 ms (target 50 ms): both met. Under 64 clients a bounded queue holds the median at 0.7 s where an unbounded one gives 1.2 s | [BENCH.md](BENCH.md) |
 | Keyword search at 100,000 chunks | 285 ms p95 reading postings from SQLite, 4.7 ms from an in-memory copy kept in step with every commit; scores identical to the last bit | [BENCH.md](BENCH.md) |
 | Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on three broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
 
@@ -670,7 +670,7 @@ Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
 
 </details>
 <details>
-<summary><strong>Phase 7: A service you can trust</strong>: full search p95 186 ms at 100,000 chunks on 2 CPUs; forget proven down to the bytes</summary>
+<summary><strong>Phase 7: A service you can trust</strong>: full search p95 160 ms at 100,000 chunks on an Apple M2, both latency targets met; forget proven down to the bytes</summary>
 
 #### How it works
 
@@ -709,31 +709,36 @@ maintain  every 5 s on the engine thread: catch the vector index up, save it; fi
 
 #### Results
 
-Measured on the build machine, 2 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), no GPU, at 100,000 chat turns. Every number is from
-[BENCH.md](BENCH.md), which the load test writes; Phase 0 judges the latency targets on the MacBook,
-whose run joins BENCH.md as a second machine.
+Measured at 100,000 chat turns on the MacBook Phase 0 names, Apple M2 (8 CPUs, 16 GB), and on the
+build machine, 2 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), no GPU. Every number is from [BENCH.md](BENCH.md), which the
+load test writes.
 
-| Search, p95 over HTTP at one client | Measured | Target |
+| Search, p95 over HTTP at one client | Apple M2 | 2 CPUs | Target |
+| --- | --- | --- | --- |
+| Full pipeline (embed, both retrievers, fusion, reranker within 250 ms) | 160 ms, all 10 candidates reranked | 186 ms, 1.4 of 10 candidates reranked | 250 ms: met on both |
+| Without the reranker | 22.8 ms | 58.3 ms | 50 ms: met on the M2, missed on 2 CPUs |
+
+| Stage, in-process p95, milliseconds | Apple M2 | 2 CPUs |
 | --- | --- | --- |
-| Full pipeline (embed, both retrievers, fusion, reranker within 250 ms) | 186 ms, the reranker reading 1.4 of 10 candidates | 250 ms: met |
-| Without the reranker | 58.3 ms | 50 ms: missed |
+| Embed the query | 15.7 | 36.0 |
+| Keyword (BM25 over 100,000 turns, the owner check) | 4.3 | 8.8 |
+| Vector (exact cosine over 100,000) | 4.4 | 17.0 |
+| Fuse | 0.2 | 0.5 |
+| Fetch the texts | 1.8 | 0.3 |
 
-| Stage, in-process p95 | Milliseconds |
-| --- | --- |
-| Embed the query | 36.0 |
-| Keyword (BM25 over 100,000 turns, the owner check) | 8.8 |
-| Vector (exact cosine over 100,000) | 17.0 |
-| Fuse, fetch the texts | 0.7 |
+On the M2:
 
-- **Keyword search**: 285 ms p95 reading postings from SQLite,
-  4.7 ms from the in-memory copy, identical scores.
-- **Overload**: at 64 clients the bounded queue keeps the median at
-  2.0 s and refuses 560 requests; unbounded, the median is
-  3.4 s. Little's law predicts both to the decimal.
-- **Writes**: remember 64.8 ms, forget 15.3 ms, forget with erase
-  710 ms (medians).
-- **Backup and restore drill**: 12.5 s to back up 689 MB while serving,
-  11.8 s to restore, 5.7 s to reopen; passed.
+- **Keyword search**: 197 ms p95 reading postings from SQLite,
+  2.1 ms from the in-memory copy, identical scores.
+- **Under load**: without the reranker, 46.7 to 52.9 searches a second whether 1 client asks or 64, so more
+  clients only wait longer. The full pipeline sheds reranking as the queue fills: no answer degraded at
+  one client, 78 of 185 at two, all 1,049 at sixteen. At 64 clients the bounded queue keeps the median at
+  0.7 s and refuses 560 requests; unbounded, the median is
+  1.2 s. Little's law predicts both.
+- **Writes**: remember 24.2 ms, forget 18.1 ms, forget with erase
+  226 ms (medians).
+- **Backup and restore drill**: 37.6 s to back up 689 MB while serving,
+  15.9 s to restore, 11.6 s to reopen; passed.
 - **Deletion**: the marker-string test passes, and fails on three broken versions of deletion.
 
 Full tables: [BENCH.md](BENCH.md). Write-up: [docs/design/07-service.md](docs/design/07-service.md).
@@ -799,7 +804,7 @@ deletes them at the end. It can also run a part at a time (`--part`, see its
 help) where one command may only run for a few minutes. `crash` keeps its state
 in `runs/crash/state.json` and resumes where it stopped.
 
-Phase 7's load test embeds 100,000 chat turns once (about 70 minutes on 2 CPUs, into the same
+Phase 7's load test embeds 100,000 chat turns once (about 35 minutes on the M2, 70 on 2 CPUs, into the same
 cache), then builds its store in a temporary folder, runs the service in a separate process and
 deletes everything at the end. Run it with nothing else busy: the numbers are the machine's.
 
@@ -953,6 +958,7 @@ docs/pr/           pull request descriptions
 - BM25 statistics and deduplicated vectors are shared by every owner in a store.
 - English only. The tokenizer approximates Lucene's Unicode word-break rules with a regular expression.
 - Timings come from a 4-CPU Linux virtual machine on an Apple-silicon MacBook.
+  Phase 7's come from the MacBook itself (Apple M2) and a 2-CPU build machine; BENCH.md has both.
   They show the order of magnitude, not a tuned benchmark. Part of FiQA's
   embeddings were computed on a second, x86 machine to save time; the cache
   merges them because it is keyed by text, and the results match the model card.
