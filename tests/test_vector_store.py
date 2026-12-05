@@ -260,3 +260,16 @@ def test_an_index_file_from_before_nonces_is_rebuilt_once(store, tmp_path):
     assert how.how == "rebuilt: written before outbox rows had nonces, so its history can't be checked"
     _, how = recover(store, tmp_path / "i")
     assert how.how == "loaded"
+
+
+def test_catching_up_past_rows_already_pruned_is_a_gap_not_silence(store, tmp_path):
+    """Found in Phase 7: if every row after the index's position was pruned, catch_up used to read nothing
+    and report 0 applied. A migration's candidate index can be that far behind; it must hear about it."""
+    from memret.vector_store import OutboxGap
+    behind = empty()
+    put(store, store.owner("u"), "a", "some text", 1)
+    live = empty()
+    checkpoint(store, live, tmp_path / "i.index")  # saves and prunes every row there is
+    assert store.pruned_through() == store.last_outbox_id() > 0
+    with pytest.raises(OutboxGap, match="pruned"):
+        catch_up(store, behind)

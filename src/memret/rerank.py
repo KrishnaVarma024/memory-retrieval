@@ -223,16 +223,22 @@ class CostModel:
 
     fixed_ms: float
     per_token_ms: float
+    margin: float = 1.0  # predictions are multiplied by this: above 1 plans for the slow batches, not the average
 
     def predict(self, tokens: int) -> float:
-        return self.fixed_ms + self.per_token_ms * tokens
+        return (self.fixed_ms + self.per_token_ms * tokens) * self.margin
 
 
-def fit_cost_model(encoder: CrossEncoder, pairs: Sequence[Pair], *, repeats: int = 2) -> CostModel:
+def fit_cost_model(encoder: CrossEncoder, pairs: Sequence[Pair], *, repeats: int = 2,
+                   margin_quantile: float | None = None) -> CostModel:
     """Time forward passes over batches of the given pairs and fit a straight line through (tokens, ms).
 
     Uses full and half batches so the fit sees a range of sizes. Needs at least
-    one full batch of pairs.
+    one full batch of pairs. margin_quantile (e.g. 0.95): also measure how far
+    actual times ran over the line, and plan with that quantile of the ratio, so
+    a budget holds for the slow batches too, not just the typical ones. Phase 7's
+    service found it needed: with the plain line, batches let in near the edge of
+    the budget overran it for more than 5% of searches.
     """
     bs = encoder.batch_size
     if len(pairs) < bs:
@@ -251,7 +257,12 @@ def fit_cost_model(encoder: CrossEncoder, pairs: Sequence[Pair], *, repeats: int
     slope, intercept = np.polyfit(x, y, 1) if len(set(tokens)) > 1 else (0.0, -1.0)
     if intercept < 0:  # a negative fixed cost is noise; refit the line through the origin instead of clipping it
         slope, intercept = float(x @ y / (x @ x)), 0.0
-    return CostModel(fixed_ms=float(intercept), per_token_ms=float(max(slope, 1e-9)))
+    slope = max(slope, 1e-9)
+    margin = 1.0
+    if margin_quantile is not None:
+        ratios = y / (intercept + slope * x)
+        margin = max(1.0, float(np.quantile(ratios, margin_quantile)))
+    return CostModel(fixed_ms=float(intercept), per_token_ms=float(slope), margin=margin)
 
 
 @dataclass(frozen=True)

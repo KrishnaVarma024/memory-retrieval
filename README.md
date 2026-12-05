@@ -9,7 +9,7 @@ produced by a command in this repository. The first layers reproduce published b
 reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
 below it or its own test suite before anything is built on top.
 
-**Status:** six of seven phases done. Next: a service (HTTP API, MCP interface, degraded modes, load tests).
+**Status:** all seven phases built. Phase 7 put the engine behind HTTP and MCP; its latency gate is judged on the MacBook run (see BENCH.md).
 
 ## Results at a glance
 
@@ -22,12 +22,19 @@ below it or its own test suite before anything is built on top.
 | Crash-safe store | A writer killed 1,000 times at random and 120 times at twelve named points: 0 documents lost or resurrected. Rankings equal Phase 3's, score for score, on 1,271 queries | [phase 5](reports/phase5/crash.md) |
 | Bitemporal memory | 58 of 58 checks of what is true now, what was true then and what was believed then; switching off any timeline rule fails a scenario. With claude-haiku-5-5 extracting the facts: 57 of 58 | [phase 6](reports/phase6/temporal.md), [extraction](reports/phase6/extraction.md) |
 | Past-chat search, LongMemEval_S | A right session in the top 5 for 95.3% of 470 questions with BM25 over turns; on a 60-question sample, hybrid finds a right turn for 10 more questions than BM25 and none fewer (p = 0.002) | [phase 6](reports/phase6/longmemeval-bm25-all.md) |
+| Service at 100,000 chunks | HTTP and MCP over one process. On 2 CPUs: full search p95 186 ms (target 250 ms, met with the reranker budget-limited), without the reranker 58.3 ms (target 50 ms, missed); under 64 clients a bounded queue holds the median at 2.0 s where an unbounded one gives 3.4 s | [BENCH.md](BENCH.md) |
+| Keyword search at 100,000 chunks | 285 ms p95 reading postings from SQLite, 4.7 ms from an in-memory copy kept in step with every commit; scores identical to the last bit | [BENCH.md](BENCH.md) |
+| Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on three broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
 
 ## Architecture
 
 ```mermaid
 flowchart TB
     agent(["Agent"])
+    subgraph service_layer["Service (Phase 7): one process"]
+        front["HTTP API and MCP tools<br/>admission: 4 running, 32 waiting, then 503"]
+        threads["engine thread: every SQLite call<br/>models thread: embed, rerank"]
+    end
     subgraph memory_layer["Memory (Phase 6)"]
         mem["remember / recall / forget<br/>facts with valid time and record time"]
         llm["Claude extractor<br/>queue, retries, call budget, repair"]
@@ -45,8 +52,10 @@ flowchart TB
     end
     vindex[("vector index file:<br/>derived, replayed")]
 
-    agent --> mem
-    agent -->|search| fuse
+    agent -->|HTTP or MCP| front
+    front --> threads
+    threads --> mem
+    threads -->|search| fuse
     mem -->|turn queued| llm
     llm -->|facts| log
     log -->|timeline rules| beliefs
@@ -59,8 +68,11 @@ flowchart TB
     outbox -->|idempotent replay| vindex
 ```
 
-SQLite holds everything that is true; the vector index and the memories are derived from it and can
-always be rebuilt and checked. Search runs BM25 and dense retrieval over the same chunks, fuses them
+An agent talks to one service process over HTTP or MCP. It admits a bounded number of requests and
+refuses the rest at once; inside, every SQLite call runs on one thread and every model call on
+another, so inference never holds the store up. SQLite holds everything that is true; the vector
+index, the keyword index's in-memory copy and the memories are derived from it and can always be
+rebuilt and checked. Search runs BM25 and dense retrieval over the same chunks, fuses them
 and reranks inside a time budget. Memory stores every chat turn at once, extracts facts through a
 queue, keeps them as an append-only log of assertions, and derives what holds at any time from it.
 
@@ -110,6 +122,30 @@ the past; `recall` can't return the superseded city; forgetting the second messa
 it would have given had the message never been sent. This exact code runs in the test suite against
 a fake API ([tests/test_quickstart.py](tests/test_quickstart.py)).
 
+### Run it as a service
+
+```bash
+uv sync --extra dense --extra service
+uv run python -m memret.serve --download-models    # once: the pinned weights; after this it runs offline
+uv run python -m memret.serve --home ~/.memret      # HTTP on 127.0.0.1:8000, MCP at /mcp/
+```
+
+```bash
+curl -s localhost:8000/v1/turns -H 'content-type: application/json' -d '{"owner": "me", "session_id": "s1",
+  "position": 0, "role": "user", "text": "Flight to Lisbon on 12 March.", "occurred_at": "2026-02-01T09:00:00Z"}'
+curl -s localhost:8000/v1/search -H 'content-type: application/json' \
+  -d '{"owner": "me", "query": "when do I fly to Portugal?"}'
+# {"results": [{"text": "Flight to Lisbon on 12 March.", "score": ..., "provenance": {"source": "chat",
+#   "session_id": "s1", ...}, "explanation": {"keyword_rank": ..., "vector_rank": 1, ...}}],
+#  "degraded": [], "timings_ms": {"queue_ms": ..., "embed_ms": ..., ...}, "request_id": "..."}
+
+claude mcp add --transport http memret http://127.0.0.1:8000/mcp/          # Claude Code, over HTTP
+claude mcp add --transport stdio memret -- uv run python -m memret.serve --home ~/.memret --stdio
+```
+
+The agent gets five tools: `search`, `remember`, `recall`, `store_document` and `forget`. Every
+answer says whether it is degraded and how; every response carries a request id and per-stage timings.
+
 ## How it was built
 
 - **Reproduce before improving.** BM25 against Anserini, the embedding pipeline against the model
@@ -123,6 +159,10 @@ a fake API ([tests/test_quickstart.py](tests/test_quickstart.py)).
   memories against a fresh derivation from their assertions after every scenario.
 - **Break it on purpose.** 1,120 process kills; every timeline rule switched off in turn to prove
   the suite catches it (when one wasn't caught, a scenario was added for it).
+- **Measure the system you ship, then fix what the measurement shows.** The 100,000-turn load test
+  found keyword search alone over a whole search's 50 ms budget (285 ms at p95 reading
+  postings from SQLite); an in-memory copy, kept in step with SQLite's commits, brought it to
+  4.7 ms with scores equal to the last bit.
 - **Report what didn't pan out.** Reranking inside the budget, SQLite's FTS5 (it couldn't reproduce
   the rankings), and the effect of supersession on answers, which isn't measured and says so.
 
@@ -136,7 +176,11 @@ a fake API ([tests/test_quickstart.py](tests/test_quickstart.py)).
    reranking doesn't pay inside the budget, and the ceiling that shows where the room is.
 4. [`docs/design/06-memory.md`](docs/design/06-memory.md): what one real model call broke that the
    tests' fake API didn't, and how the suite's own test data was hiding a bug.
-5. [`src/memret/stats.py`](src/memret/stats.py): the paired tests behind every "better" in this file.
+5. [`tests/test_deletion.py`](tests/test_deletion.py): "forget" proven down to the bytes of every file,
+   and the three broken versions of deletion it was checked against.
+6. [`docs/design/07-service.md`](docs/design/07-service.md): two threads on purpose, a queue with a
+   bound, and changing the embedding model while the service keeps answering.
+7. [`src/memret/stats.py`](src/memret/stats.py): the paired tests behind every "better" in this file.
 
 ## Results by phase
 
@@ -625,6 +669,75 @@ extraction: [reports/phase6/extraction.md](reports/phase6/extraction.md).
 Write-up: [docs/design/06-memory.md](docs/design/06-memory.md).
 
 </details>
+<details>
+<summary><strong>Phase 7: A service you can trust</strong>: full search p95 186 ms at 100,000 chunks on 2 CPUs; forget proven down to the bytes</summary>
+
+#### How it works
+
+```
+request ─ admission: 4 running, 32 waiting, the next refused at once (503, Retry-After) ─ deadline 10 s
+search    embed the query (models thread) ─ refresh, filters, BM25, cosine, fuse, fetch (engine thread)
+          ─ rerank the top 10 in batches of 5 while the 250 ms budget allows (models thread) ─ explain each result
+remember  chunk, cached vectors (engine) ─ embed what's new (models) ─ commit (engine)
+forget    delete (engine) ─ save the vector index without it ─ fold in and truncate the log ─ answer
+maintain  every 5 s on the engine thread: catch the vector index up, save it; finish an erase a backup blocked
+```
+
+- **Two threads** (`service.py`): every SQLite call on the engine thread (the connection belongs to
+  it, and the store has one writer), every model call on the models thread, so a 20 ms embedding never
+  holds up a 2 ms read. HTTP (`api.py`) and MCP (`mcp_tools.py`) are thin layers over the same
+  `Service`, so both get the same validation, back-pressure, degraded modes and traces.
+- **Degraded, and saying so** (`pipeline.py`): the query can't be embedded, keyword only; keyword
+  search fails, vectors only; the reranker runs out of time or fails, the fused order (or its top 5
+  reranked). A disk error stops the search: 503 with the request id, never a half-true answer.
+- **Back-pressure and deadlines**: past 4 running and 32 waiting a request is refused at once. Work a
+  deadline abandoned still finishes on its thread, so every write is idempotent and a retry finds it done.
+- **Ready means ready**: 503 with Retry-After until the store is recovered, the models are loaded and
+  warm, and the reranker's cost model is fitted on this machine.
+- **Forget means forgotten** (`tests/test_deletion.py`): a planted marker is looked for in the API,
+  every table, both indexes, the embedding cache, the bytes of every file (right after the forget and
+  after shutdown) and the request log. Checked against three broken versions of deletion.
+- **Backups while serving** (`backup.py`): one read snapshot through a second connection, so writes
+  continue; restore refuses a running store and a damaged backup; a drill restores, opens and checks.
+- **A new embedding model without downtime** (`migrate.py`): backfill while search uses the old one,
+  a candidate index from one snapshot, compare, switch in one step on the engine thread, roll back,
+  retire the old vectors.
+- **Keyword postings in memory** (`postings.py`): a derived copy of SQLite's postings, changed only
+  after a write's COMMIT, so never ahead of the database; scores equal to the last bit.
+- **Nothing leaves the machine by default**: 127.0.0.1 only, models loaded offline, extraction off. A
+  test blocks every socket and runs a whole session.
+
+#### Results
+
+Measured on the build machine, 2 CPUs (Intel(R) Xeon(R) Processor @ 2.10GHz), no GPU, at 100,000 chat turns. Every number is from
+[BENCH.md](BENCH.md), which the load test writes; Phase 0 judges the latency targets on the MacBook,
+whose run joins BENCH.md as a second machine.
+
+| Search, p95 over HTTP at one client | Measured | Target |
+| --- | --- | --- |
+| Full pipeline (embed, both retrievers, fusion, reranker within 250 ms) | 186 ms, the reranker reading 1.4 of 10 candidates | 250 ms: met |
+| Without the reranker | 58.3 ms | 50 ms: missed |
+
+| Stage, in-process p95 | Milliseconds |
+| --- | --- |
+| Embed the query | 36.0 |
+| Keyword (BM25 over 100,000 turns, the owner check) | 8.8 |
+| Vector (exact cosine over 100,000) | 17.0 |
+| Fuse, fetch the texts | 0.7 |
+
+- **Keyword search**: 285 ms p95 reading postings from SQLite,
+  4.7 ms from the in-memory copy, identical scores.
+- **Overload**: at 64 clients the bounded queue keeps the median at
+  2.0 s and refuses 560 requests; unbounded, the median is
+  3.4 s. Little's law predicts both to the decimal.
+- **Writes**: remember 64.8 ms, forget 15.3 ms, forget with erase
+  710 ms (medians).
+- **Backup and restore drill**: 12.5 s to back up 689 MB while serving,
+  11.8 s to restore, 5.7 s to reopen; passed.
+- **Deletion**: the marker-string test passes, and fails on three broken versions of deletion.
+
+Full tables: [BENCH.md](BENCH.md). Write-up: [docs/design/07-service.md](docs/design/07-service.md).
+</details>
 
 ## Reproduce
 
@@ -632,7 +745,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 368 tests, under a minute, no network
+uv run pytest -q                              # 438 tests, about a minute, no network
 ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
@@ -658,6 +771,13 @@ uv run python -m memret.evaluate_memory --part temporal      # Phase 6's gate: t
 uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25   # downloads 277 MB once; under a minute
 uv run python -m memret.evaluate_memory --part longmemeval --retrievers bm25,dense,hybrid --per-type 10   # embeds; half an hour on 2 CPUs
 ANTHROPIC_API_KEY=... uv run python -m memret.evaluate_memory --part extraction   # Claude on the suite, at most 200 calls
+
+uv sync --extra dense --extra service                 # Phase 7
+uv run python -m memret.serve --download-models      # the pinned weights, once; the service then runs offline
+uv run python -m memret.serve --home ~/.memret        # the service: HTTP on 127.0.0.1:8000, MCP at /mcp/
+uv run python -m memret.loadtest embed               # 100,000 LongMemEval turns through bge-small, once per machine
+uv run python -m memret.loadtest run                 # the load test, about half an hour: reports/phase7/bench-<machine>.json
+uv run python -m memret.loadtest report              # BENCH.md from every machine's JSON
 ```
 
 Data is fetched from the BeIR datasets on the Hugging Face Hub at pinned
@@ -679,6 +799,10 @@ deletes them at the end. It can also run a part at a time (`--part`, see its
 help) where one command may only run for a few minutes. `crash` keeps its state
 in `runs/crash/state.json` and resumes where it stopped.
 
+Phase 7's load test embeds 100,000 chat turns once (about 70 minutes on 2 CPUs, into the same
+cache), then builds its store in a temporary folder, runs the service in a separate process and
+deletes everything at the end. Run it with nothing else busy: the numbers are the machine's.
+
 Phase 4's first evaluation reads about 295,000 (query, document) pairs through
 the small reranker and 18,700 through the larger one: about three hours on
 four CPU cores. Scores are cached the same way, so later runs take a minute.
@@ -689,7 +813,7 @@ chosen depends on its speed.
 
 ## Design decisions
 
-The six that shaped the most code:
+The eight that shaped the most code:
 
 | Decision | Why | Alternative considered |
 | --- | --- | --- |
@@ -698,10 +822,12 @@ The six that shaped the most code:
 | Only settings whose measured p95 fits the budget can be chosen | A setting the serving machine can't afford isn't a result, it's a wish | Choose on quality, then hope it's fast enough |
 | SQLite is the only source of truth; the vector index is derived through an outbox | Two stores can't commit together; with an outbox, a crash leaves only work to redo, never a disagreement | Write both and hope |
 | Assertions never change; memories are derived from them | Late news, "what did we believe then" and exact forgetting all need the history, which in-place edits destroy | Phase 0's `memories` rows with `valid_to` and `superseded_by`, edited as news arrives |
+| One thread for every SQLite call, one for every model call | The connection belongs to one thread and the store has one writer; inference off that thread never holds up a 2 ms read | A thread pool sharing the connection behind a lock |
+| A bounded queue: past 4 running and 32 waiting, refuse at once | An unbounded queue turns a burst into minutes of latency for everyone; a fast 503 tells the client to back off | Queue everything and let clients time out |
 | Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
 
 <details>
-<summary>All 34 decisions, each with the alternative considered</summary>
+<summary>All 42 decisions, each with the alternative considered</summary>
 
 | Decision | Why | Alternative considered |
 | --- | --- | --- |
@@ -733,12 +859,20 @@ The six that shaped the most code:
 | Erasure as an option, not the default | It rewrites the whole index file; bulk deletes shouldn't pay that per document | Erase on every forget |
 | Kill the process 1,000 times and recount everything after each | Crash bugs live in rare interleavings that unit tests don't reach | Reason about it and test the happy path |
 | Assertions never change; memories are derived from them | Late news, "what did we believe then" and exact forgetting all need the history, which in-place edits destroy | Phase 0's `memories` rows with `valid_to` and `superseded_by`, edited as news arrives |
+| One thread for every SQLite call, one for every model call | The connection belongs to one thread and the store has one writer; inference off that thread never holds up a 2 ms read | A thread pool sharing the connection behind a lock |
+| A bounded queue: past 4 running and 32 waiting, refuse at once | An unbounded queue turns a burst into minutes of latency for everyone; a fast 503 tells the client to back off | Queue everything and let clients time out |
 | Valid time and record time, both queryable | An agent must explain what it believed when it acted, not only what is true now | Valid time only |
 | Slots from a fixed vocabulary | Supersession only works if the same attribute always has the same name | Let the model name slots freely |
 | Always store the turn; extract facts after, through a queue | A failed or slow model loses nothing, and the turn is searchable at once | Store facts only, or extract inside the write |
 | Filter recall to valid memories inside both retrievers | Filtering the fused list returns fewer than k, and lets a superseded fact take a valid one's place | Filter after fusion |
 | A correction names the value it corrects, resolved at derivation | A model gives days, not times, so "same instant" can't express a correction; resolving late keeps forgetting exact | Copy the wrong statement's timestamp at write time |
 | Measure retrieval on LongMemEval, not answers | Answers need ~90,000 extraction calls, an answering model and a judge | End-to-end QA |
+| A deadline per request, and every write idempotent | A thread can't be cancelled, so timed-out work finishes; a retry must then find it done, not do it twice | Cancel work, which Python threads can't |
+| Degrade, and say so, rather than fail | A search without its reranker or without vectors is still worth returning; a silent partial answer isn't | Fail the request on any stage's error |
+| Forget erases by default: the index file and the log, at once | A crash right after a forget must not leave the text on disk; a test checks the files the moment the forget returns | Erase in the background, later |
+| Back up through a second connection, in one step | One read snapshot is consistent and, in WAL mode, never blocks the writer | Copy the files, or stop the service |
+| Change the embedding model by backfill, snapshot, then one switch step | Search keeps working throughout; the step that switches also finishes the stragglers, so it converges under load | Re-embed offline and restart |
+| Keep the postings in memory, derived and updated only after COMMIT | Keyword search at 100,000 chunks: 285 ms p95 from SQLite, 4.7 ms from memory, scores unchanged; a crash loses nothing to recover | Read SQLite per query, or WAND-style pruning |
 
 </details>
 
@@ -781,14 +915,25 @@ src/memret/
     temporal.py    the temporal suite's runner (temporal_suite.json holds the scenarios)
     longmemeval.py LongMemEval_S: pinned download, per-question retrieval, scores
     evaluate_memory.py  command: the temporal suite, extraction with Claude, LongMemEval
+    postings.py    the keyword index's postings kept in memory, derived from SQLite, never ahead
+    pipeline.py    the read path in stages: embed, retrieve, rerank, assemble; degraded modes; explanations
+    service.py     the service: engine and models threads, admission, deadlines, startup, maintenance
+    api.py         the HTTP API (FastAPI)
+    mcp_tools.py   the same operations as MCP tools
+    models.py      the real embedder and reranker, loaded offline, warmed, the cost model fitted
+    serve.py       command: run the service over HTTP or MCP stdio
+    backup.py      online backups, restores, the restore drill
+    migrate.py     changing the embedding model without downtime
+    loadtest.py    command: the 100,000-turn load test; bench_report.py lays out BENCH.md
 examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
-tests/             368 tests
+tests/             438 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands
 reports/phase4/    results written by the Phase 4 commands
 reports/phase5/    results written by the Phase 5 commands
 reports/phase6/    results written by the Phase 6 commands
+reports/phase7/    the load test's raw results, one JSON per machine (BENCH.md lays them out)
 docs/design/       one write-up per phase
 docs/pr/           pull request descriptions
 ```
@@ -801,7 +946,10 @@ docs/pr/           pull request descriptions
   written to disk is not tested (that needs LazyFS or similar). The crash run used an x86 container.
 - One writer process per store, enforced by a lock. Concurrent readers are possible with WAL but untested.
 - Erasure reaches the store's own files, not backups or blocks the file system freed.
-- The store's keyword search is nine times slower than in memory on FiQA, which squeezes Phase 4's budget.
+- Phase 5's keyword search read its postings from SQLite and was nine times slower than in memory on FiQA.
+  Phase 7 keeps a copy of the postings in memory (16 bytes a posting, rebuilt at every start),
+  which brings it back; a store whose postings don't fit in memory would need Phase 5's path, kept as
+  the fallback.
 - BM25 statistics and deduplicated vectors are shared by every owner in a store.
 - English only. The tokenizer approximates Lucene's Unicode word-break rules with a regular expression.
 - Timings come from a 4-CPU Linux virtual machine on an Apple-silicon MacBook.
@@ -825,6 +973,13 @@ docs/pr/           pull request descriptions
   superseded; only slots change. The slot vocabulary is fixed and English.
 - LongMemEval is retrieval only, on the S version (about 50 sessions per question).
 - Dates are UTC days: "yesterday" said late at night in India can put a fact's start up to a day off.
+- The service listens on 127.0.0.1 with no authentication: it is one machine's local memory, not a
+  network service. One process owns a store; the stdio MCP server can't run beside the HTTP one on the
+  same store.
+- Forgetting with erase rewrites the whole vector index file, so its cost grows with the store
+  (see BENCH.md); bulk deletes should erase once at the end.
+- A model migration's progress lives in the service's memory. Stopped midway, the vectors backfilled
+  so far are kept and a new migration resumes from them, but the candidate index is rebuilt.
 
 ## Roadmap
 
@@ -836,4 +991,4 @@ docs/pr/           pull request descriptions
 | 4 | Cross-encoder reranking under a latency budget | Done |
 | 5 | SQLite store, transactional outbox, deletes, crash tests | Done |
 | 6 | Agent memory: fact extraction, deduplication, facts that change over time | Done |
-| 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | Next |
+| 7 | Service: API, MCP interface, degraded modes, load tests, provable deletion | Done |

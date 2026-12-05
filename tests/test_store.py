@@ -318,3 +318,14 @@ def test_outbox_times_are_read_as_utc_whatever_the_local_time_zone(store):
         else:
             os.environ["TZ"] = old
         time.tzset()
+
+
+def test_a_store_refuses_to_open_with_another_model_than_its_active_one(tmp_path):
+    """Found in Phase 7: opening with another model registered a second 'active' model, and search then
+    ran over only the chunks written since, compared against the wrong model's query vectors."""
+    from memret.store import ModelMismatch
+    s = Store(tmp_path / "m.sqlite", MODEL)
+    s.close()
+    with pytest.raises(ModelMismatch, match="its active embedding model is"):
+        Store(tmp_path / "m.sqlite", ModelSpec("another/model", "1", MODEL.dim))
+    Store(tmp_path / "m.sqlite", MODEL).close()  # its own model still opens it

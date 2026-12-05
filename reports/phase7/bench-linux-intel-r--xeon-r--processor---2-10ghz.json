@@ -1,0 +1,664 @@
+{
+  "machine": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "python": "3.13.18",
+    "cpus": 2,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "memory_gb": 8,
+    "torch": "2.15.0+cpu",
+    "torch_threads": 2
+  },
+  "when": "2026-12-05T15:07:54Z",
+  "corpus": {
+    "source": "LongMemEval_S, first distinct turns",
+    "chunks": 100000,
+    "owners": 1,
+    "queries": 500
+  },
+  "build": {
+    "chunks": 100000,
+    "seconds": 119.3,
+    "db_mb": 689.4,
+    "index_mb": 147.2
+  },
+  "startup": {
+    "models_seconds": 15.9,
+    "process_start_to_ready_seconds": 16.71
+  },
+  "keyword": {
+    "sqlite": {
+      "open_seconds": 0.0,
+      "latency_ms": {
+        "p50": 163.06,
+        "p95": 284.93,
+        "p99": 355.76,
+        "mean": 170.36,
+        "n": 200
+      }
+    },
+    "memory": {
+      "open_seconds": 4.24,
+      "latency_ms": {
+        "p50": 2.94,
+        "p95": 4.73,
+        "p99": 5.85,
+        "mean": 3.0,
+        "n": 200
+      }
+    },
+    "identical": true,
+    "queries": 200
+  },
+  "pipeline": {
+    "cost_model": {
+      "fixed_ms": 5.367,
+      "per_token_ms": 0.14312,
+      "margin": 1.235
+    },
+    "no_rerank": {
+      "stages": {
+        "embed_ms": {
+          "p50": 25.6,
+          "p95": 35.98,
+          "p99": 89.35,
+          "mean": 27.78,
+          "n": 500
+        },
+        "keyword_ms": {
+          "p50": 4.53,
+          "p95": 8.76,
+          "p99": 10.72,
+          "mean": 4.91,
+          "n": 500
+        },
+        "vector_ms": {
+          "p50": 14.77,
+          "p95": 17.01,
+          "p99": 18.43,
+          "mean": 14.61,
+          "n": 500
+        },
+        "fuse_ms": {
+          "p50": 0.38,
+          "p95": 0.48,
+          "p99": 0.56,
+          "mean": 0.39,
+          "n": 500
+        },
+        "fetch_ms": {
+          "p50": 0.18,
+          "p95": 0.26,
+          "p99": 0.3,
+          "mean": 0.18,
+          "n": 500
+        },
+        "total_ms": {
+          "p50": 46.41,
+          "p95": 61.37,
+          "p99": 111.16,
+          "mean": 48.0,
+          "n": 500
+        }
+      },
+      "degraded": {},
+      "mean_reranked": 0.0,
+      "queries": 500
+    },
+    "rerank_within_budget": {
+      "stages": {
+        "embed_ms": {
+          "p50": 23.58,
+          "p95": 34.61,
+          "p99": 38.63,
+          "mean": 24.59,
+          "n": 500
+        },
+        "keyword_ms": {
+          "p50": 4.4,
+          "p95": 8.62,
+          "p99": 10.74,
+          "mean": 4.83,
+          "n": 500
+        },
+        "vector_ms": {
+          "p50": 13.99,
+          "p95": 16.73,
+          "p99": 18.42,
+          "mean": 14.33,
+          "n": 500
+        },
+        "fuse_ms": {
+          "p50": 0.37,
+          "p95": 0.51,
+          "p99": 0.55,
+          "mean": 0.38,
+          "n": 500
+        },
+        "fetch_ms": {
+          "p50": 0.17,
+          "p95": 0.27,
+          "p99": 0.33,
+          "mean": 0.18,
+          "n": 500
+        },
+        "rerank_ms": {
+          "p50": 4.14,
+          "p95": 146.32,
+          "p99": 169.33,
+          "mean": 28.87,
+          "n": 500
+        },
+        "total_ms": {
+          "p50": 49.87,
+          "p95": 192.82,
+          "p99": 210.16,
+          "mean": 73.45,
+          "n": 500
+        }
+      },
+      "degraded": {
+        "not_reranked": 388,
+        "partially_reranked": 89
+      },
+      "mean_reranked": 1.35,
+      "queries": 500
+    },
+    "rerank_unbounded": {
+      "stages": {
+        "embed_ms": {
+          "p50": 23.1,
+          "p95": 31.67,
+          "p99": 38.75,
+          "mean": 23.44,
+          "n": 500
+        },
+        "keyword_ms": {
+          "p50": 4.56,
+          "p95": 8.03,
+          "p99": 10.14,
+          "mean": 4.81,
+          "n": 500
+        },
+        "vector_ms": {
+          "p50": 13.41,
+          "p95": 16.72,
+          "p99": 18.26,
+          "mean": 13.97,
+          "n": 500
+        },
+        "fuse_ms": {
+          "p50": 0.38,
+          "p95": 0.5,
+          "p99": 0.56,
+          "mean": 0.38,
+          "n": 500
+        },
+        "fetch_ms": {
+          "p50": 0.16,
+          "p95": 0.24,
+          "p99": 0.29,
+          "mean": 0.18,
+          "n": 500
+        },
+        "rerank_ms": {
+          "p50": 316.93,
+          "p95": 414.75,
+          "p99": 466.4,
+          "mean": 315.73,
+          "n": 500
+        },
+        "total_ms": {
+          "p50": 360.16,
+          "p95": 458.79,
+          "p99": 513.53,
+          "mean": 358.94,
+          "n": 500
+        }
+      },
+      "degraded": {},
+      "mean_reranked": 10.0,
+      "queries": 500
+    }
+  },
+  "http": {
+    "search_no_rerank": {
+      "levels": [
+        {
+          "concurrency": 1,
+          "seconds": 20.0,
+          "answered": 425,
+          "throughput_per_s": 21.26,
+          "latency_ms": {
+            "p50": 45.21,
+            "p95": 58.28,
+            "p99": 69.45,
+            "mean": 46.88,
+            "n": 425
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 0.03,
+            "p95": 0.05,
+            "p99": 0.09,
+            "mean": 0.03,
+            "n": 425
+          }
+        },
+        {
+          "concurrency": 2,
+          "seconds": 20.1,
+          "answered": 414,
+          "throughput_per_s": 20.64,
+          "latency_ms": {
+            "p50": 97.45,
+            "p95": 121.86,
+            "p99": 132.9,
+            "mean": 96.68,
+            "n": 414
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 0.03,
+            "p95": 0.04,
+            "p99": 0.09,
+            "mean": 0.03,
+            "n": 414
+          }
+        },
+        {
+          "concurrency": 4,
+          "seconds": 20.2,
+          "answered": 402,
+          "throughput_per_s": 19.94,
+          "latency_ms": {
+            "p50": 199.56,
+            "p95": 240.07,
+            "p99": 264.77,
+            "mean": 199.8,
+            "n": 402
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 0.03,
+            "p95": 0.04,
+            "p99": 0.09,
+            "mean": 0.03,
+            "n": 402
+          }
+        },
+        {
+          "concurrency": 8,
+          "seconds": 20.3,
+          "answered": 436,
+          "throughput_per_s": 21.49,
+          "latency_ms": {
+            "p50": 369.75,
+            "p95": 419.33,
+            "p99": 439.29,
+            "mean": 369.58,
+            "n": 436
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 180.03,
+            "p95": 211.79,
+            "p99": 227.93,
+            "mean": 178.15,
+            "n": 436
+          }
+        },
+        {
+          "concurrency": 16,
+          "seconds": 20.6,
+          "answered": 429,
+          "throughput_per_s": 20.82,
+          "latency_ms": {
+            "p50": 761.44,
+            "p95": 895.04,
+            "p99": 920.16,
+            "mean": 757.76,
+            "n": 429
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 566.65,
+            "p95": 667.52,
+            "p99": 703.31,
+            "mean": 559.86,
+            "n": 429
+          }
+        },
+        {
+          "concurrency": 32,
+          "seconds": 21.4,
+          "answered": 437,
+          "throughput_per_s": 20.44,
+          "latency_ms": {
+            "p50": 1572.65,
+            "p95": 1721.38,
+            "p99": 1784.67,
+            "mean": 1514.98,
+            "n": 437
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 1363.59,
+            "p95": 1517.31,
+            "p99": 1570.94,
+            "mean": 1312.67,
+            "n": 437
+          }
+        },
+        {
+          "concurrency": 64,
+          "seconds": 21.6,
+          "answered": 416,
+          "throughput_per_s": 19.23,
+          "latency_ms": {
+            "p50": 1879.89,
+            "p95": 2045.12,
+            "p99": 2067.67,
+            "mean": 1802.5,
+            "n": 416
+          },
+          "refused": 560,
+          "refused_latency_ms": {
+            "p50": 13.14,
+            "p95": 73.5,
+            "p99": 216.19,
+            "mean": 24.38,
+            "n": 560
+          },
+          "refused_why": {
+            "overloaded": 560
+          },
+          "errors": 0,
+          "degraded": 0,
+          "server_queue_ms": {
+            "p50": 1666.41,
+            "p95": 1812.77,
+            "p99": 1861.5,
+            "mean": 1582.92,
+            "n": 416
+          }
+        }
+      ],
+      "start_to_ready_seconds": 10.63
+    },
+    "search_full": {
+      "levels": [
+        {
+          "concurrency": 1,
+          "seconds": 20.0,
+          "answered": 272,
+          "throughput_per_s": 13.59,
+          "latency_ms": {
+            "p50": 51.64,
+            "p95": 185.7,
+            "p99": 209.35,
+            "mean": 73.43,
+            "n": 272
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 260,
+          "server_queue_ms": {
+            "p50": 0.02,
+            "p95": 0.04,
+            "p99": 0.05,
+            "mean": 0.03,
+            "n": 272
+          }
+        },
+        {
+          "concurrency": 2,
+          "seconds": 20.0,
+          "answered": 311,
+          "throughput_per_s": 15.54,
+          "latency_ms": {
+            "p50": 112.57,
+            "p95": 217.8,
+            "p99": 262.56,
+            "mean": 128.43,
+            "n": 311
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 309,
+          "server_queue_ms": {
+            "p50": 0.02,
+            "p95": 0.04,
+            "p99": 0.09,
+            "mean": 0.03,
+            "n": 311
+          }
+        },
+        {
+          "concurrency": 4,
+          "seconds": 20.2,
+          "answered": 382,
+          "throughput_per_s": 18.94,
+          "latency_ms": {
+            "p50": 209.28,
+            "p95": 294.7,
+            "p99": 324.53,
+            "mean": 210.79,
+            "n": 382
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 382,
+          "server_queue_ms": {
+            "p50": 0.03,
+            "p95": 0.04,
+            "p99": 0.12,
+            "mean": 0.04,
+            "n": 382
+          }
+        },
+        {
+          "concurrency": 8,
+          "seconds": 20.2,
+          "answered": 371,
+          "throughput_per_s": 18.34,
+          "latency_ms": {
+            "p50": 434.0,
+            "p95": 530.81,
+            "p99": 569.56,
+            "mean": 434.03,
+            "n": 371
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 371,
+          "server_queue_ms": {
+            "p50": 208.79,
+            "p95": 267.45,
+            "p99": 291.16,
+            "mean": 208.33,
+            "n": 371
+          }
+        },
+        {
+          "concurrency": 16,
+          "seconds": 20.6,
+          "answered": 409,
+          "throughput_per_s": 19.86,
+          "latency_ms": {
+            "p50": 817.05,
+            "p95": 925.12,
+            "p99": 967.0,
+            "mean": 794.84,
+            "n": 409
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 409,
+          "server_queue_ms": {
+            "p50": 600.12,
+            "p95": 687.74,
+            "p99": 726.86,
+            "mean": 585.78,
+            "n": 409
+          }
+        },
+        {
+          "concurrency": 32,
+          "seconds": 21.3,
+          "answered": 427,
+          "throughput_per_s": 20.01,
+          "latency_ms": {
+            "p50": 1587.91,
+            "p95": 1749.95,
+            "p99": 1824.0,
+            "mean": 1550.24,
+            "n": 427
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 427,
+          "server_queue_ms": {
+            "p50": 1382.97,
+            "p95": 1532.33,
+            "p99": 1579.54,
+            "mean": 1341.68,
+            "n": 427
+          }
+        },
+        {
+          "concurrency": 64,
+          "seconds": 21.9,
+          "answered": 391,
+          "throughput_per_s": 17.87,
+          "latency_ms": {
+            "p50": 1985.47,
+            "p95": 2363.66,
+            "p99": 2415.35,
+            "mean": 1935.89,
+            "n": 391
+          },
+          "refused": 560,
+          "refused_latency_ms": {
+            "p50": 14.01,
+            "p95": 98.08,
+            "p99": 131.78,
+            "mean": 24.2,
+            "n": 560
+          },
+          "refused_why": {
+            "overloaded": 560
+          },
+          "errors": 0,
+          "degraded": 391,
+          "server_queue_ms": {
+            "p50": 1749.01,
+            "p95": 2116.35,
+            "p99": 2138.61,
+            "mean": 1699.45,
+            "n": 391
+          }
+        }
+      ],
+      "start_to_ready_seconds": 16.71
+    },
+    "search_full_unbounded_queue": {
+      "levels": [
+        {
+          "concurrency": 64,
+          "seconds": 22.8,
+          "answered": 428,
+          "throughput_per_s": 18.74,
+          "latency_ms": {
+            "p50": 3408.83,
+            "p95": 3809.61,
+            "p99": 3915.35,
+            "mean": 3198.81,
+            "n": 428
+          },
+          "refused": 0,
+          "refused_latency_ms": {},
+          "refused_why": {},
+          "errors": 0,
+          "degraded": 428,
+          "server_queue_ms": {
+            "p50": 3179.76,
+            "p95": 3600.26,
+            "p99": 3683.25,
+            "mean": 2966.26,
+            "n": 428
+          }
+        }
+      ],
+      "start_to_ready_seconds": 17.9
+    }
+  },
+  "writes": {
+    "remember_ms": {
+      "p50": 64.81,
+      "p95": 80.1,
+      "p99": 82.64,
+      "mean": 58.05,
+      "n": 30
+    },
+    "forget_ms": {
+      "p50": 15.34,
+      "p95": 22.6,
+      "p99": 23.82,
+      "mean": 16.68,
+      "n": 15
+    },
+    "forget_with_erase_ms": {
+      "p50": 709.54,
+      "p95": 759.25,
+      "p99": 771.42,
+      "mean": 711.34,
+      "n": 15
+    }
+  },
+  "backup": {
+    "backup_seconds": 12.486,
+    "restore_seconds": 11.759,
+    "open_seconds_rebuilding_index": 5.706,
+    "backup_mb": 689.4,
+    "counts_match": true,
+    "searches_ok": "20/20",
+    "passed": true
+  }
+}
