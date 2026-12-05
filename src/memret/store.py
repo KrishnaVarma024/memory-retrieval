@@ -257,6 +257,15 @@ class CheckpointBlocked(Exception):
     """The write-ahead log couldn't be folded in and truncated: another connection is reading it."""
 
 
+class ModelMismatch(Exception):
+    """The store is opened with an embedding model that isn't its active one.
+
+    Its vectors are another model's: searching them with this model's query
+    vectors compares two different spaces. (Before Phase 7 this silently
+    registered a second active model, and search ran over only the chunks
+    written since.) Open it with its active model, or migrate (migrate.py)."""
+
+
 def content_hash(text: str) -> str:
     """Identity of a text: the same characters, in any Unicode normal form, hash the same."""
     return hashlib.sha256(unicodedata.normalize("NFC", text).encode("utf-8")).hexdigest()
@@ -383,16 +392,21 @@ class Store:
                 self.con.execute(statement)
 
     def _register_model(self, model: ModelSpec) -> int:
-        row = self.con.execute("SELECT id, dim FROM embedding_models WHERE name = ? AND revision = ?",
-                               (model.fingerprint, model.revision)).fetchone()
-        if row is not None:
-            if row[1] != model.dim:
-                raise ValueError(f"{model.fingerprint} is registered with dim {row[1]}, not {model.dim}")
-            return row[0]
-        with self._write():
-            cur = self.con.execute("INSERT INTO embedding_models(name, revision, dim, status) VALUES (?, ?, ?, 'active')",
-                                   (model.fingerprint, model.revision, model.dim))
-        return cur.lastrowid
+        """This model's id, if it is the store's active model; a new store makes it the active one."""
+        active = self.con.execute("SELECT id, name, dim FROM embedding_models WHERE status = 'active'").fetchone()
+        if active is None:  # a new store
+            with self._write():
+                cur = self.con.execute(
+                    "INSERT INTO embedding_models(name, revision, dim, status) VALUES (?, ?, ?, 'active') "
+                    "ON CONFLICT(name, revision) DO UPDATE SET status = 'active' RETURNING id",
+                    (model.fingerprint, model.revision, model.dim))
+                return cur.fetchone()[0]
+        if active[1] != model.fingerprint:
+            raise ModelMismatch(f"{self.path}: its active embedding model is {active[1]}, not {model.fingerprint}; "
+                                "open it with that model, or migrate to this one")
+        if active[2] != model.dim:
+            raise ValueError(f"{model.fingerprint} is registered with dim {active[2]}, not {model.dim}")
+        return active[0]
 
     # ----- transactions ---------------------------------------------------------------------------
 

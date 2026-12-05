@@ -257,6 +257,11 @@ def catch_up(store: Store, index: VectorIndex, *, batch: int = 10_000) -> int:
 
     Raises OutboxGap if a row the index needs is missing, before applying anything of that batch.
     """
+    if index.applied < store.pruned_through():
+        # The rows after `applied` were pruned. Without this check, when *every* later row is gone, the
+        # loop below finds nothing to read and reports success: the index would silently miss chunks.
+        # The live index can't get here (pruning never passes its saved position); a migration's candidate can.
+        raise OutboxGap(f"outbox rows after {index.applied} were pruned (through {store.pruned_through()})")
     total = 0
     while True:
         rows = store.outbox_after(index.applied, batch)
