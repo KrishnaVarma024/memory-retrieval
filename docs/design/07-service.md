@@ -132,20 +132,21 @@ moment, truncating it would break the backup's snapshot, so the forget
 answers `erased: false` and maintenance truncates once the backup is done.
 
 The proof is `tests/test_deletion.py`. It plants a unique marker in a
-document, a chat turn, and the fact extracted from it. Another owner stores
-a passage word for word the same as one of the first owner's, so the two
-share one cached embedding. Then it forgets, through the API, piece by piece
-and as a whole owner, and looks for the marker:
+document, a chat turn, and the fact extracted from it. Both owners store
+the same passage word for word, so the two share one cached embedding, and
+the test checks that they do (two references) before going on. Then it
+forgets, through the API, piece by piece and as a whole owner, and looks for
+the marker:
 
 - in the API's answers: search by keyword and by each forgotten chunk's exact
   text (so its vector is the query), recall, facts;
 - in every row of every table, the keyword index's terms, the vector index in
-  memory;
+  memory, and the in-memory copy of the postings (it must still equal SQLite's);
 - in every file in the store's folder, byte for byte, the moment the forget
   returns and again after shutdown. The needles are the marker, every term
   the analyzer makes of it, the exact bytes of each forgotten vector, each
   cache key and each content hash;
-- in the request log.
+- in every log record, from every logger at every level.
 
 The other owner's copy must survive, found by both retrievers, its cache row
 one reference lighter.
@@ -156,6 +157,23 @@ an erase that doesn't save the vector index. All three fail. The third first
 passed: the test only checked files after shutdown, and a clean shutdown
 saves the index anyway. A crash right after the forget would have left the
 vectors on disk. The files are now checked the moment the forget returns.
+
+Five more breaks came later. Two were caught as they stood: the query logged
+through the request logger, and a term's row kept after its last chunk goes.
+Three passed:
+
+- **A query logged through `memret.service`.** The test only raised
+  `memret.requests` to INFO, so another logger's INFO record never reached it.
+  The service logs at INFO in production, so that line would have been
+  written. All 457 tests passed. The test now captures every logger at DEBUG.
+- **Removals skipped in the in-memory postings.** The chunks are gone from
+  SQLite and their owner is cleared, so no answer shows them; only the
+  postings test noticed. The deletion test now checks the copy too.
+- **A forget that leaves the shared cache row's count alone.** The "shared"
+  passage was never shared: Alice's note is cut into 12-word chunks and none
+  of them equals it, so its count was 1 from the start and the check on Bob's
+  row held whatever the forget did. Alice now stores the passage as a
+  document of its own, and the test asserts the count is 2 before forgetting.
 
 ### Backups, and the drill
 
@@ -374,7 +392,11 @@ migration, postings and pipeline tests, with fake models so they run in
 seconds; and the real models end to end (HTTP, MCP over HTTP and over stdio).
 Three of the tests were checked by breaking the code they guard: deletion
 three ways, the postings copy three ways (a rollback reaching it, removals
-skipped, a score one part in 10^15 off), and migration's pruning hold. Every
+skipped, a score one part in 10^15 off), and migration's pruning hold. Later,
+adding a chunk's terms in the opposite order in *both* BM25 paths passed
+every test: the paths still agreed with each other, and the Phase 1
+comparison's few short queries never let one chunk match three terms. Both
+paths are now also checked against Phase 1 over a random collection. Every
 one of them failed as it should, and two of those checks found real gaps in
 the tests themselves. Phase 5's parity tests (rankings equal Phase 3's, score
 for score) pass with the postings in memory.
