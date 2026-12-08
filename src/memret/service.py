@@ -40,6 +40,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -111,6 +112,12 @@ class Trace:
     """One request: its id, and how long each stage took. Returned with the response and logged."""
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     timings_ms: dict[str, float] = field(default_factory=dict)
+    tool: str | None = None  # the MCP tool this request called, if it was one
+
+
+# The HTTP request being served, so an MCP tool (called under it, with no `request` of its own) can time its work
+# into the same log line.
+current_trace: ContextVar[Trace | None] = ContextVar("memret_trace", default=None)
 
 
 class Admission:

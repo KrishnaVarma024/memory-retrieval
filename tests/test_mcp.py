@@ -1,10 +1,13 @@
 import asyncio
+import json
+import logging
 import socket
 import threading
 import time
 
 import uvicorn
-from fakes import FakeEncoder, FakeModels
+from fakes import FakeEncoder, FakeModels, wait_ready
+from fastapi.testclient import TestClient
 from mcp import Client
 
 from memret.api import create_app
@@ -13,6 +16,7 @@ from memret.rerank import RerankConfig
 from memret.service import Service, Settings
 
 NOTES = "The billing service runs in Frankfurt. The rollback plan uses the blue cluster."
+MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
 
 def settings(tmp_path):
@@ -78,3 +82,35 @@ def test_the_http_service_serves_the_same_tools_at_slash_mcp(tmp_path):
         server.should_exit = True
         thread.join(10)
     assert service.state == "stopped"
+
+
+def test_an_mcp_call_over_http_logs_its_tool_and_its_stage_timings(tmp_path, caplog):
+    """Every MCP call is POST /mcp/; without the tool's name and timings, a slow MCP search couldn't be told
+    from a forget in the log."""
+    caplog.set_level(logging.INFO, logger="memret.requests")
+    app = create_app(Service(Settings(home=tmp_path / "home", rerank=None), FakeModels()))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:  # a local host: no keys, so the rebinding check is on
+        wait_ready(c)
+        for tool, arguments in (("store_document", {"owner": "u", "external_id": "ops", "text": NOTES}),
+                                ("search", {"owner": "u", "query": "Frankfurt billing"})):
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+            r = c.post("/mcp/", json=body, headers=MCP_HEADERS)
+            assert r.status_code == 200 and r.json()["result"]["isError"] is False
+    lines = [json.loads(r.getMessage()) for r in caplog.records if r.name == "memret.requests"]
+    calls = [line for line in lines if line["path"] == "/mcp/"]
+    assert [line["tool"] for line in calls] == ["store_document", "search"]
+    assert {"embed_ms", "commit_ms"} <= set(calls[0]["timings_ms"])
+    assert {"queue_ms", "embed_ms", "keyword_ms", "vector_ms", "total_ms"} <= set(calls[1]["timings_ms"])
+    assert all("tool" not in line for line in lines if line["path"] != "/mcp/")  # the HTTP routes' lines are as they were
+
+
+def test_an_agent_that_calls_during_startup_is_told_to_wait_and_that_nothing_changed(tmp_path):
+    async def main():
+        service = Service(settings(tmp_path), FakeModels(encoder=FakeEncoder()))  # never started
+        async with Client(build_mcp(service)) as client:
+            result = await client.call_tool("remember", {
+                "owner": "u", "session_id": "s", "position": 0, "role": "user", "text": "hi", "occurred_at": "2026-02-01"})
+            return result
+    result = asyncio.run(main())
+    text = result.content[0].text
+    assert result.is_error and "nothing was read or changed" in text and "wait 10 seconds" in text
