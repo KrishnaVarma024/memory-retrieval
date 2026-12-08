@@ -24,7 +24,7 @@ below it or its own test suite before anything is built on top.
 | Past-chat search, LongMemEval_S | A right session in the top 5 for 95.3% of 470 questions with BM25 over turns; on a 60-question sample, hybrid finds a right turn for 10 more questions than BM25 and none fewer (p = 0.002) | [phase 6](reports/phase6/longmemeval-bm25-all.md) |
 | Service at 100,000 chunks | HTTP and MCP over one process. On the MacBook (Apple M2): full search p95 160 ms with all 10 candidates reranked (target 250 ms), without the reranker 22.8 ms (target 50 ms): both met. Under 64 clients a bounded queue holds the median at 0.7 s where an unbounded one gives 1.2 s | [BENCH.md](BENCH.md) |
 | Keyword search at 100,000 chunks | 285 ms p95 reading postings from SQLite, 4.7 ms from an in-memory copy kept in step with every commit; scores identical to the last bit | [BENCH.md](BENCH.md) |
-| Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on three broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
+| Deletion you can prove | A planted marker is gone from every answer, table, index, cache, file byte and log the moment `forget` returns; the test fails on eight broken versions of deletion | [test_deletion.py](tests/test_deletion.py) |
 | Deployed | Running on Fly.io in Singapore behind API keys bound to owners; every smoke check passes from Bengaluru, warm and after a cold start (33.6 s). The image is built and smoke-tested in CI on every pull request | [phase 8](docs/design/08-production.md) |
 
 ## Architecture
@@ -198,7 +198,7 @@ On Fly.io, `fly.toml` runs one 1 GB machine in Singapore with a volume that stop
 4. [`docs/design/06-memory.md`](docs/design/06-memory.md): what one real model call broke that the
    tests' fake API didn't, and how the suite's own test data was hiding a bug.
 5. [`tests/test_deletion.py`](tests/test_deletion.py): "forget" proven down to the bytes of every file,
-   and the three broken versions of deletion it was checked against.
+   and the eight broken versions of deletion it was checked against.
 6. [`docs/design/07-service.md`](docs/design/07-service.md): two threads on purpose, a queue with a
    bound, and changing the embedding model while the service keeps answering.
 7. [`src/memret/stats.py`](src/memret/stats.py): the paired tests behind every "better" in this file.
@@ -717,7 +717,7 @@ maintain  every 5 s on the engine thread: catch the vector index up, save it; fi
   warm, and the reranker's cost model is fitted on this machine.
 - **Forget means forgotten** (`tests/test_deletion.py`): a planted marker is looked for in the API,
   every table, both indexes, the embedding cache, the bytes of every file (right after the forget and
-  after shutdown) and the request log. Checked against three broken versions of deletion.
+  after shutdown) and every log record. Checked against eight broken versions of deletion.
 - **Backups while serving** (`backup.py`): one read snapshot through a second connection, so writes
   continue; restore refuses a running store and a damaged backup; a drill restores, opens and checks.
 - **A new embedding model without downtime** (`migrate.py`): backfill while search uses the old one,
@@ -760,7 +760,7 @@ On the M2:
   226 ms (medians).
 - **Backup and restore drill**: 37.6 s to back up 689 MB while serving,
   15.9 s to restore, 11.6 s to reopen; passed.
-- **Deletion**: the marker-string test passes, and fails on three broken versions of deletion.
+- **Deletion**: the marker-string test passes, and fails on eight broken versions of deletion.
 
 Full tables: [BENCH.md](BENCH.md). Write-up: [docs/design/07-service.md](docs/design/07-service.md).
 </details>
@@ -819,7 +819,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 457 tests, about a minute, no network
+uv run pytest -q                              # 458 tests, about a minute, no network
 ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
@@ -1006,7 +1006,7 @@ src/memret/
     auth.py        API keys: hashes, owners, admin; command: make a key
     smoke.py       command: check a running deploy from outside and time it
 examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
-tests/             457 tests
+tests/             458 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands

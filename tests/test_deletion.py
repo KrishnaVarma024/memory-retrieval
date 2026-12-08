@@ -1,21 +1,22 @@
 """Phase 0's gate: deletion you can prove.
 
 A unique marker string is planted in an owner's document, in a chat turn, and
-(through extraction) in a fact derived from that turn. Another owner stores a
-passage word for word the same as one of the first owner's, so the two share
-one cached embedding. Everything is checkpointed, so the marker is in the
-vector index file too. Then the first owner's data is forgotten through the
+(through extraction) in a fact derived from that turn. Both owners store the
+same passage word for word, so the two share one cached embedding (the test
+checks that they do before it forgets anything). Everything is checkpointed,
+so the marker is in the vector index file too. Then the first owner's data is forgotten through the
 API, and the test looks for the marker every way it could come back:
 
 - the API: search (by keyword and by the exact vector), recall, facts;
 - every row of every table, and the keyword index's terms;
+- the in-memory copy of the keyword index, which must still equal SQLite's;
 - the vector index, in memory and on disk;
 - every file in the store's folder, byte by byte: the database, its
   write-ahead log and shared-memory file, the index file. The needles are the
   marker, every term the analyzer makes of it, the exact bytes of each
   forgotten chunk's vector, the cache key of each forgotten text and the
   content hash of each forgotten document;
-- the request log.
+- every log record, from every logger at every level.
 
 The other owner's copy of the shared passage must survive: its cached vector
 loses one reference, not its row, and it is still found by both retrievers.
@@ -76,7 +77,7 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
     service = Service(Settings(home=tmp_path / "home", chunk_words=12, chunk_overlap=2, maintain_every_s=60,
                                rerank=RerankConfig(candidates=4, max_length=64, weight=1.0)),
                       FakeModels(encoder=FakeEncoder()), extractor=ScriptedExtractor(script))
-    caplog.set_level(logging.INFO, logger="memret.requests")
+    caplog.set_level(logging.DEBUG)  # every logger, every level: a leak can come through any of them
     with TestClient(create_app(service)) as c:
         wait_ready(c)
         c.post("/v1/documents", json={"owner": "alice", "external_id": "notes/secret.md", "text": note})
@@ -84,6 +85,7 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
                                   "occurred_at": "2026-01-05T10:00:00Z"})
         c.post("/v1/documents", json={"owner": "alice", "external_id": "notes/other.md",
                                       "text": "an unrelated note about lunch on fridays"})
+        c.post("/v1/documents", json={"owner": "alice", "external_id": "notes/shared.md", "text": SHARED})
         c.post("/v1/documents", json={"owner": "bob", "external_id": "shared.md", "text": SHARED})
         assert c.portal.call(service.extract_once) == {"done": 1}
 
@@ -99,6 +101,12 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
             all_secret = con.execute("SELECT id, text FROM chunks WHERE document_id = ?", (secret_doc,)).fetchall()
             return rows, all_secret, secret_doc
         marked, secret_chunks, secret_doc = on_engine(alices)
+        shared_key = cache_key(service.engine.store.model.fingerprint, SHARED)
+
+        def shared_refs():
+            return on_engine(lambda: service.engine.store.con.execute(
+                "SELECT ref_count FROM embedding_cache WHERE key = ?", (shared_key,)).fetchone())
+        assert shared_refs() == (2,)  # one cached vector, really shared: otherwise the check on Bob proves nothing
         assert len(marked) == 3  # the note's chunk, the turn, the extracted fact
         on_engine(service.engine.checkpoint)  # the marker's vectors are in the index file now
         assert mark.encode() in (tmp_path / "home" / "memory.sqlite").read_bytes() or \
@@ -113,6 +121,8 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
             assert c.delete("/v1/documents", params={"owner": "alice", "external_id": "notes/secret.md"}).json() == \
                 {"deleted": True, "erased": True}
             assert c.delete("/v1/turns", params={"owner": "alice", "session_id": "s", "position": 0}).json() == \
+                {"deleted": True, "erased": True}
+            assert c.delete("/v1/documents", params={"owner": "alice", "external_id": "notes/shared.md"}).json() == \
                 {"deleted": True, "erased": True}
         else:
             assert c.delete("/v1/owners", params={"owner": "alice"}).json() == {"deleted": True, "erased": True}
@@ -136,6 +146,7 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
             return {t: n for t in tables if (n := sum(mark in repr(r) for r in con.execute(f"SELECT * FROM {t}")))}
         assert on_engine(rows_with_marker) == {}
         assert not set(forgotten_ids) & set(on_engine(lambda: service.engine.index.ids.tolist()))
+        assert on_engine(service.engine.store.postings_problems) == []  # the in-memory keyword copy let go too
         assert on_engine(lambda: service.engine.store.con.execute(
             "SELECT count(*) FROM terms WHERE term IN (%s)" % ",".join("?" * len(service.engine.analyzer(mark))),
             service.engine.analyzer(mark)).fetchone()[0]) == 0
@@ -144,9 +155,7 @@ def test_a_forgotten_marker_is_gone_from_every_answer_row_index_cache_and_file(t
         bob = c.post("/v1/search", json={"owner": "bob", "query": SHARED}).json()["results"]
         assert bob and bob[0]["text"] == SHARED
         assert bob[0]["explanation"]["keyword_rank"] == 1 and bob[0]["explanation"]["vector_rank"] == 1
-        key = cache_key(service.engine.store.model.fingerprint, SHARED)
-        assert on_engine(lambda: service.engine.store.con.execute(
-            "SELECT ref_count FROM embedding_cache WHERE key = ?", (key,)).fetchone()) == (1,)
+        assert shared_refs() == (1,)
 
     # And again after the service shut down: closing must not bring anything back.
     assert leaks(tmp_path / "home", found) == {}

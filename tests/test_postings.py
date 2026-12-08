@@ -1,8 +1,10 @@
 import numpy as np
 import pytest
 
+from memret.bm25 import BM25, InvertedIndex
 from memret.embed import ModelSpec
 from memret.store import NewDocument, Store
+from memret.text import DEFAULT
 
 MODEL = ModelSpec("test/model", "1", 4)
 WORDS = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma".split()
@@ -49,6 +51,30 @@ def test_the_copy_equals_sqlite_and_scores_are_identical_through_random_writes_a
     plain.close()
     mem.close()
 
+
+
+def test_both_paths_score_exactly_as_phase_1_does(tmp_path):
+    """The test above shows the two paths agree; this one shows they're right. A change made to both the same
+    way (adding a chunk's terms in another order, say) keeps them agreeing, so they are checked against
+    Phase 1's BM25 too. Many random queries of up to five terms, because the order of a sum only shows in the
+    last bit when one chunk matches three or more of them, and then only for some values."""
+    rng = np.random.default_rng(7)
+    mem = Store(tmp_path / "m.sqlite", MODEL, postings_in_memory=True)
+    owners = [mem.owner(f"o{i}") for i in range(3)]
+    for _ in range(300):
+        mem.put_document(doc(int(rng.choice(owners)), f"d{rng.integers(0, 60)}", text(rng), rng))
+    live = dict(mem.con.execute("SELECT id, text FROM chunks ORDER BY id").fetchall())
+    ids = sorted(live)
+    phase1 = BM25(InvertedIndex([DEFAULT(live[i]) for i in ids]), k1=0.9, b=0.4)
+    plain = Store(tmp_path / "m.sqlite", MODEL)
+    for _ in range(200):
+        terms = DEFAULT(" ".join(rng.choice(WORDS, size=int(rng.integers(1, 6)))))
+        expected = {ids[i]: float(s) for i, s in enumerate(phase1.scores(terms)) if s > 0}
+        for store in (mem, plain):
+            got_ids, got = store.bm25_arrays(terms, 0.9, 0.4)
+            assert dict(zip(got_ids.tolist(), got.tolist())) == expected, terms  # equal to the last bit
+    plain.close()
+    mem.close()
 
 def test_a_copy_that_cant_be_updated_is_dropped_and_sqlite_answers(tmp_path, monkeypatch):
     rng = np.random.default_rng(1)
