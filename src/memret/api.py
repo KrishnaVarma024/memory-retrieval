@@ -39,7 +39,7 @@ from . import auth
 from .auth import Forbidden, Keys, bearer
 from .extract import iso_time
 from .pipeline import NothingToSearchWith, StoreUnavailable
-from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut, Trace
+from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut, Trace, current_trace
 
 requests_log = logging.getLogger("memret.requests")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -199,11 +199,16 @@ def create_app(service: Service, *, mcp: bool = True, keys: Keys | None = None) 
         t = Trace(request_id=given) if _REQUEST_ID.match(given) else Trace()
         request.state.trace = t
         start = time.perf_counter()
-        response = await call_next(request)
+        token = current_trace.set(t)
+        try:
+            response = await call_next(request)
+        finally:
+            current_trace.reset(token)
         response.headers["X-Request-ID"] = t.request_id
         requests_log.info(json.dumps({
             "request_id": t.request_id, "method": request.method, "path": request.url.path,
             "status": response.status_code, "ms": round((time.perf_counter() - start) * 1000, 3),
+            **({"tool": t.tool} if t.tool else {}),  # every MCP call is POST /mcp/: this says which one
             "timings_ms": t.timings_ms, "degraded": getattr(request.state, "degraded", []),
             "key": getattr(request.state, "key", None)}))  # the key's name, never the key
         return response

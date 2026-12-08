@@ -9,7 +9,7 @@ produced by a command in this repository. The first layers reproduce published b
 reproduces the in-memory rankings to the last bit, and every later layer is checked against the one
 below it or its own test suite before anything is built on top.
 
-**Status:** all eight phases built. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md); Phase 8 packaged it as a Docker image with API keys and deployed it to Fly.io, where it passes its smoke test.
+**Status:** complete: all eight phases built, tested and merged. Phase 7 put the engine behind HTTP and MCP and met both of Phase 0's latency targets on the MacBook (see BENCH.md); Phase 8 packaged it as a Docker image with API keys and deployed it to Fly.io, where it passes its smoke test.
 
 ## Results at a glance
 
@@ -819,7 +819,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --extra dense                         # Phase 1 alone needs only `uv sync`
-uv run pytest -q                              # 458 tests, about a minute, no network
+uv run pytest -q                              # 460 tests, about a minute, no network
 ANTHROPIC_API_KEY=... uv run python examples/quickstart.py   # the example above: two model calls
 uv run python -m memret.evaluate --dataset all   # Phase 1: downloads 26 MB once; about 15 s after that
 uv run python -m memret.tune --dataset all       # Phase 1: k1/b grid and analyzer ablation; about 45 s
@@ -1006,7 +1006,7 @@ src/memret/
     auth.py        API keys: hashes, owners, admin; command: make a key
     smoke.py       command: check a running deploy from outside and time it
 examples/          quickstart.py, the example above (tests/test_quickstart.py runs it)
-tests/             458 tests
+tests/             460 tests
 reports/phase1/    results written by the Phase 1 commands
 reports/phase2/    results written by the Phase 2 commands
 reports/phase3/    results written by the Phase 3 commands

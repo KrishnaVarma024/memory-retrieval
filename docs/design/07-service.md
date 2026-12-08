@@ -122,6 +122,12 @@ loaded and warmed, and the reranker's cost model fitted on this machine,
 slow first call or an index that is still catching up. The two halves run in
 parallel, on their own threads.
 
+An agent over MCP gets no header, only the error's text, so that text carries
+the wait instead: not ready, starting can take up to a minute, nothing was read
+or changed, wait 10 seconds and repeat the call. It first said "try again in a
+second", which an agent takes literally; startup takes about 12 s on the
+MacBook and 33.6 s on a stopped Fly machine.
+
 ### Forget means forgotten
 
 `DELETE` defaults to `erase=true`: the delete commits (search can't return
@@ -287,7 +293,9 @@ the network. Extraction (`--extract`) is off by default. A test blocks every
 socket connection and DNS lookup and runs a whole session (startup, store,
 remember, search, forget an owner): nothing tries. Request logs carry ids,
 statuses and timings, never text; the deletion test checks the log for the
-marker too.
+marker too. Every MCP call arrives as `POST /mcp/`, so its line also names the
+tool, and the tool's stage timings go into the same line as an HTTP route's
+do (the request's trace reaches the tool through a context variable).
 
 ## Results
 

@@ -25,12 +25,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .auth import Forbidden
 from .pipeline import NothingToSearchWith, StoreUnavailable
-from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut
+from .service import Conflict, Invalid, NotReady, Overloaded, Service, TimedOut, current_trace
 
 # Failures an agent can act on, and what to tell it. Anything else is a crash: the agent sees only
 # "Error executing tool", and the traceback goes to the server's log.
 _ANTICIPATED = {
-    NotReady: "the memory service is starting; try again in a second",
+    # Startup loads the models: about 12 s on the MacBook, 33.6 s on a stopped Fly machine. An agent told "a
+    # second" retries once, fails again and reports memory broken, so it gets the real wait, and that nothing changed.
+    NotReady: "the memory service isn't ready (starting can take up to a minute); nothing was read or changed, "
+              "so wait 10 seconds and repeat this exact call",
     Overloaded: "the memory service is busy; try again in a second",
     TimedOut: "the memory service took too long; try again (writes are safe to repeat)",
     StoreUnavailable: "the memory store reported an error; try again later",
@@ -45,6 +48,8 @@ _ANTICIPATED = {
 def _anticipated(fn):
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        if (trace := current_trace.get()) is not None:  # served over HTTP: name the tool in the request's log line
+            trace.tool = fn.__name__
         try:
             return await fn(*args, **kwargs)
         except tuple(_ANTICIPATED) as err:
@@ -75,7 +80,8 @@ def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
     @_anticipated
     async def search(owner: str, query: str, k: int = 5, sources: list[str] | None = None,
                      since: str | None = None, until: str | None = None) -> dict[str, Any]:
-        out = await service.search(owner, query, k=k, sources=sources, since=since, until=until)
+        out = await service.search(owner, query, k=k, sources=sources, since=since, until=until,
+                                   trace=current_trace.get())
         return {"results": [{"text": r["text"], "score": round(r["score"], 4), **r["provenance"]}
                             for r in out["results"]], "degraded": out["degraded"]}
 
@@ -83,13 +89,13 @@ def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
                              "are mined for facts in the background.")
     @_anticipated
     async def remember(owner: str, session_id: str, position: int, role: str, text: str, occurred_at: str) -> dict[str, Any]:
-        return await service.remember(owner, session_id, position, role, text, occurred_at)
+        return await service.remember(owner, session_id, position, role, text, occurred_at, trace=current_trace.get())
 
     @server.tool(structured_output=True, description="Facts about the owner that hold now, or that held at `as_of` (ISO 8601), most "
                              "relevant to `query` first. A superseded fact never appears as current.")
     @_anticipated
     async def recall(owner: str, query: str, k: int = 5, as_of: str | None = None) -> dict[str, Any]:
-        out = await service.recall(owner, query, k=k, as_of=as_of)
+        out = await service.recall(owner, query, k=k, as_of=as_of, trace=current_trace.get())
         return {"facts": [{k_: m[k_] for k_ in ("memory_id", "slot", "value", "text", "valid_from", "valid_to")}
                           for m in out["memories"]], "degraded": out["degraded"]}
 
@@ -97,7 +103,7 @@ def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
                              "id again replaces it.")
     @_anticipated
     async def store_document(owner: str, external_id: str, text: str) -> dict[str, Any]:
-        return await service.ingest(owner, "file", external_id, text)
+        return await service.ingest(owner, "file", external_id, text, trace=current_trace.get())
 
     @server.tool(structured_output=True, description="Forget something for good, everywhere it is stored: a document (external_id), "
                              "a chat turn (session_id and position), a fact (memory_id), or everything the owner "
@@ -108,12 +114,13 @@ def build_mcp(service: Service, *, lifespan=None) -> MCPServer:
         given = [external_id is not None, session_id is not None or position is not None, memory_id is not None, all]
         if sum(given) != 1 or (session_id is None) != (position is None):
             raise ValueError("give exactly one of: external_id; session_id with position; memory_id; all=true")
+        trace = current_trace.get()
         if external_id is not None:
-            return await service.forget_document(owner, "file", external_id)
+            return await service.forget_document(owner, "file", external_id, trace=trace)
         if session_id is not None:
-            return await service.forget_turn(owner, session_id, position)
+            return await service.forget_turn(owner, session_id, position, trace=trace)
         if memory_id is not None:
-            return await service.forget_memory(owner, memory_id)
-        return await service.forget_owner(owner)
+            return await service.forget_memory(owner, memory_id, trace=trace)
+        return await service.forget_owner(owner, trace=trace)
 
     return server
